@@ -3129,6 +3129,11 @@ class Envs:
     SGLANG_DSA_DEQUANT_PAGED_FAST = EnvBool(False)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
+    # Fused SiTU (SoftCap-GLU) + dynamic per-token FP8 E4M3 quantization on SAIL/PPU.
+    SGLANG_SAIL_FUSED_SITU_QUANT_FP8 = EnvBool(False)
+    # Reuse one per-token FP8 quantization of MoE hidden states across
+    # routed_expert_down_proj and shared_experts.gate_up_proj on SAIL/PPU.
+    SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT = EnvBool(False)
 
 
 envs = Envs()

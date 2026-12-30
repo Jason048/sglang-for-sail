@@ -437,6 +437,69 @@ def _dense_mlp_parallel_group() -> str:
     )
 
 
+_LOGGED_OPT_HITS: set[str] = set()
+
+
+def _log_opt_hit(flag: str) -> None:
+    if flag not in _LOGGED_OPT_HITS:
+        _LOGGED_OPT_HITS.add(flag)
+        logger.info("[OPT_HIT] %s", flag)
+
+
+def _quantize_shared_moe_input(
+    hidden_states: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+
+    _log_opt_hit("SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT")
+    return sglang_per_token_quant_fp8(hidden_states.contiguous())
+
+
+def _accepts_sail_per_token_fp8_input(linear: Optional[nn.Module]) -> bool:
+    """Whether ``linear`` runs per-channel dynamic FP8 W8A8 and accepts ``(x_q, x_scale)``."""
+    if linear is None:
+        return False
+    if getattr(linear, "input_is_parallel", True) is not True:
+        return False
+    qm = getattr(linear, "quant_method", None)
+    weight = getattr(linear, "weight", None)
+    if qm is None or weight is None or weight.dtype != torch.float8_e4m3fn:
+        return False
+    if (
+        getattr(qm, "is_online_channelwise_fp8", False) is True
+        and getattr(qm, "accepts_prequantized_input", False) is True
+    ):
+        return True
+    if weight.ndim != 2 or getattr(linear, "input_scale", None) is not None:
+        return False
+    weight_scale = getattr(linear, "weight_scale", None)
+    if (
+        weight_scale is None
+        or weight.shape[1] <= 1
+        or weight_scale.numel() != weight.shape[1]
+    ):
+        return False
+    from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import (
+        CompressedTensorsW8A8Fp8,
+    )
+    from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
+    from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
+
+    if isinstance(qm, W8A8Fp8LinearMethod):
+        return True
+    if isinstance(qm, Fp8LinearMethod):
+        return (
+            not getattr(qm, "block_quant", False)
+            and not getattr(qm, "block_fp8_as_mxfp8", False)
+            and not getattr(linear, "mxfp8_view", False)
+            and getattr(qm, "use_per_token_if_dynamic", False) is True
+        )
+    scheme = getattr(linear, "scheme", None)
+    if isinstance(scheme, CompressedTensorsW8A8Fp8):
+        return scheme.weight_block_size is None and not scheme.is_static_input_scheme
+    return False
+
+
 class KimiK3MLP(nn.Module):
     """K3 MLP; SiLU or SiTU activation."""
 
@@ -484,10 +547,36 @@ class KimiK3MLP(nn.Module):
         else:
             raise ValueError(f"Unsupported activation: {hidden_act}")
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states) -> torch.Tensor:
         gate_up, _ = self.gate_up_proj(hidden_states)
-        hidden_states = self.act_fn(gate_up)
-        hidden_states, _ = self.down_proj(hidden_states)
+        act_out = None
+        if (
+            is_sail()
+            and envs.SGLANG_SAIL_FUSED_SITU_QUANT_FP8.get()
+            and not get_forward().sp_active
+            and isinstance(self.act_fn, SituAndMul)
+            and _accepts_sail_per_token_fp8_input(self.down_proj)
+        ):
+            from sglang.kernels.ops.activation.situ_and_mul_quant_fp8_ppu import (
+                situ_and_mul_quant_fp8_ppu,
+                situ_and_mul_quant_fp8_ppu_covered,
+                situ_and_mul_quant_fp8_ppu_enabled,
+            )
+
+            if (
+                situ_and_mul_quant_fp8_ppu_enabled()
+                and situ_and_mul_quant_fp8_ppu_covered(
+                    gate_up, self.act_fn.beta, self.act_fn.linear_beta
+                )
+            ):
+                act_out = situ_and_mul_quant_fp8_ppu(
+                    gate_up,
+                    beta=self.act_fn.beta,
+                    linear_beta=self.act_fn.linear_beta,
+                )
+        if act_out is None:
+            act_out = self.act_fn(gate_up)
+        hidden_states, _ = self.down_proj(act_out)
         return hidden_states
 
 
@@ -1385,11 +1474,39 @@ class KimiK3MoE(nn.Module):
             routed,
         )
 
+    def _can_reuse_shared_fp8_quant(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        fine_grained_overlap: bool = False,
+        shared_on_stream: bool = False,
+        sail_shared_comm_overlap: bool = False,
+    ) -> bool:
+        shared_mlp = getattr(self, "_shared_mlp", self.shared_experts)
+        return (
+            is_sail()
+            and envs.SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT.get()
+            and self.use_latent_moe
+            and self.routed_expert_down_proj is not None
+            and shared_mlp is not None
+            and not self._shared_experts_tp_comm
+            and not fine_grained_overlap
+            and not shared_on_stream
+            and not sail_shared_comm_overlap
+            and not get_forward().sp_active
+            and hidden_states.dtype == torch.bfloat16
+            and hidden_states.ndim == 2
+            and hidden_states.shape[0] > 0
+            and _accepts_sail_per_token_fp8_input(self.routed_expert_down_proj)
+            and _accepts_sail_per_token_fp8_input(shared_mlp.gate_up_proj)
+        )
+
     def _ep_front_overlap(
         self,
         hidden_states: torch.Tensor,
         *,
         valid_token_count: Optional[torch.Tensor] = None,
+        reuse_shared_quant: bool = False,
     ):
         """Overlap the exact fp32 gate+top-k with the latent down projection.
 
@@ -1420,23 +1537,34 @@ class KimiK3MoE(nn.Module):
 
         current_stream = torch.cuda.current_stream()
         self.alt_stream.wait_stream(current_stream)
-        with torch.cuda.stream(self.alt_stream):
-            router_logits = self.gate(hidden_states)
-            topk_kwargs = (
-                {"num_token_non_padded": valid_token_count}
-                if valid_token_count is not None
-                else {}
-            )
-            topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
+        try:
+            with torch.cuda.stream(self.alt_stream):
+                router_logits = self.gate(hidden_states)
+                topk_kwargs = (
+                    {"num_token_non_padded": valid_token_count}
+                    if valid_token_count is not None
+                    else {}
+                )
+                topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
 
-        routed_input, _ = self.routed_expert_down_proj(hidden_states)
-        current_stream.wait_stream(self.alt_stream)
+            prequant_hidden = (
+                _quantize_shared_moe_input(hidden_states)
+                if reuse_shared_quant
+                else None
+            )
+            routed_input, _ = self.routed_expert_down_proj(
+                hidden_states if prequant_hidden is None else prequant_hidden
+            )
+        finally:
+            current_stream.wait_stream(self.alt_stream)
         # Top-k tensors were allocated on alt_stream but are consumed by the
         # routed experts on current_stream. Tell the caching allocator about
         # that lifetime before alt_stream is reused for the shared experts.
         for value in topk_output:
             if isinstance(value, torch.Tensor):
                 value.record_stream(current_stream)
+        if reuse_shared_quant:
+            return topk_output, routed_input, prequant_hidden
         return topk_output, routed_input
 
     def _reduce_shared(self, shared_output: torch.Tensor) -> torch.Tensor:
@@ -1569,7 +1697,7 @@ class KimiK3MoE(nn.Module):
         shared_alt_output = None
         shared_ag_event = None
 
-        def issue_shared():
+        def issue_shared(prequant_input=None):
             nonlocal shared_input, shared_output, shared_event, shared_gather_event
             if self.shared_experts is None or hidden_states.shape[0] == 0:
                 return
@@ -1596,15 +1724,23 @@ class KimiK3MoE(nn.Module):
                 if shared_ag_event is not None:
                     current_stream.wait_event(shared_ag_event)
                 else:
-                    shared_input = hidden_states
+                    shared_input = (
+                        prequant_input if prequant_input is not None else hidden_states
+                    )
                     if self._shared_experts_tp_comm:
                         shared_input = self._gather_shared_expert_inputs(hidden_states)
                 self.alt_stream.wait_stream(current_stream)
+                if prequant_input is not None:
+                    for value in prequant_input:
+                        if hasattr(value, "record_stream"):
+                            value.record_stream(self.alt_stream)
                 with torch.cuda.stream(self.alt_stream):
                     shared_output = self._shared_mlp(shared_input)
                     shared_event = self.alt_stream.record_event()
             else:
-                shared_output = self._forward_shared_experts(hidden_states)
+                shared_output = self._forward_shared_experts(
+                    prequant_input if prequant_input is not None else hidden_states
+                )
 
         fuse_mega_norm = (
             self._use_mega_moe
@@ -1729,13 +1865,30 @@ class KimiK3MoE(nn.Module):
         # Front: gate + TopK (+ latent down-proj when merged). Strategy table:
         # kernels/ops/moe/moe_front.py.
         routed_input = self._ep_front(hidden_states)
-        if routed_input is None and not fine_grained_overlap:
-            routed_input = self._ep_front_overlap(
-                hidden_states, valid_token_count=valid_token_count
+        reuse_shared_quant = (
+            routed_input is None
+            and is_sail()
+            and envs.SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT.get()
+            and not ((_is_npu and self._sbo_shared_overlap) or shared_on_stream)
+            and self._can_reuse_shared_fp8_quant(
+                hidden_states,
+                fine_grained_overlap=fine_grained_overlap,
+                shared_on_stream=shared_on_stream,
+                sail_shared_comm_overlap=sail_shared_comm_overlap,
             )
+        )
+        prequant_hidden = None
+        if routed_input is None and not fine_grained_overlap:
+            overlap_kwargs = {"valid_token_count": valid_token_count}
+            if reuse_shared_quant:
+                overlap_kwargs["reuse_shared_quant"] = True
+            routed_input = self._ep_front_overlap(hidden_states, **overlap_kwargs)
         topk_output = None
         if routed_input is not None:
-            topk_output, routed_input = routed_input
+            if len(routed_input) == 3:
+                topk_output, routed_input, prequant_hidden = routed_input
+            else:
+                topk_output, routed_input = routed_input
         elif hidden_states.shape[0] == 0:
             # An idle DP-attention rank routes nothing but still enters the EP dispatch.
             topk_output = self.topk.empty_topk_output(hidden_states.device)
@@ -1750,8 +1903,10 @@ class KimiK3MoE(nn.Module):
                 else {}
             )
             topk_output = self.topk(hidden_states, router_logits, **topk_kwargs)
+            if reuse_shared_quant:
+                prequant_hidden = _quantize_shared_moe_input(hidden_states)
         if not ((_is_npu and self._sbo_shared_overlap) or shared_on_stream):
-            issue_shared()
+            issue_shared(prequant_hidden)
 
         if not self.use_latent_moe:
             expert_output = self.experts(hidden_states, topk_output)
@@ -1775,6 +1930,8 @@ class KimiK3MoE(nn.Module):
                 # quantized matmul does not accept an empty activation, so
                 # materialize its shape-only result without launching GEMM.
                 routed_input = hidden_states.new_empty((0, self.moe_hidden_size))
+            elif prequant_hidden is not None:
+                routed_input, _ = self.routed_expert_down_proj(prequant_hidden)
             else:
                 routed_input, _ = self.routed_expert_down_proj(hidden_states)
         expert_output = run_experts(routed_input, topk_output)

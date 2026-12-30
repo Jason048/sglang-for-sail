@@ -1,7 +1,7 @@
 """PPU MoE front: fusion priority, automatic overlap, and stream reuse."""
 
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -13,7 +13,11 @@ from sglang.srt.layers.quantization.w8a8_fp8 import (
     W8A8Fp8Config,
     W8A8Fp8LinearMethod,
 )
-from sglang.srt.models.kimi_k3 import KimiK3MoE
+from sglang.srt.models.kimi_k3 import (
+    _LOGGED_OPT_HITS,
+    KimiK3MoE,
+    _accepts_sail_per_token_fp8_input,
+)
 from sglang.srt.utils import get_device_sm, is_sail
 from sglang.test.ci.ci_register import register_cuda_ci, register_ppu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -93,6 +97,109 @@ class TestKimiK3FrontOverlapScope(CustomTestCase):
         owner._ep_front_overlap.assert_not_called()
         owner.routed_expert_down_proj.assert_not_called()
         owner.experts.assert_called_once_with(latent, topk)
+
+    def test_accepts_sail_per_token_fp8_input_contract(self):
+        qm = W8A8Fp8LinearMethod(W8A8Fp8Config(True))
+        valid = SimpleNamespace(
+            input_is_parallel=True,
+            input_scale=None,
+            weight=torch.empty((16, 32), dtype=torch.float8_e4m3fn),
+            weight_scale=torch.ones((1, 32), dtype=torch.float32),
+            quant_method=qm,
+        )
+        self.assertTrue(_accepts_sail_per_token_fp8_input(valid))
+
+        per_tensor = SimpleNamespace(**vars(valid))
+        per_tensor.weight_scale = torch.ones((1,), dtype=torch.float32)
+        self.assertFalse(_accepts_sail_per_token_fp8_input(per_tensor))
+
+        static_input = SimpleNamespace(**vars(valid))
+        static_input.input_scale = torch.ones((1,), dtype=torch.float32)
+        self.assertFalse(_accepts_sail_per_token_fp8_input(static_input))
+
+        non_parallel = SimpleNamespace(**vars(valid))
+        non_parallel.input_is_parallel = False
+        self.assertFalse(_accepts_sail_per_token_fp8_input(non_parallel))
+
+        bf16_weight = SimpleNamespace(**vars(valid))
+        bf16_weight.weight = torch.empty((16, 32), dtype=torch.bfloat16)
+        self.assertFalse(_accepts_sail_per_token_fp8_input(bf16_weight))
+
+    def test_shared_fp8_tuple_reused_by_both_projections(self):
+        hidden = torch.ones(2, 16, dtype=torch.bfloat16)
+        latent = torch.ones(2, 4, dtype=torch.bfloat16)
+        for front_overlap in (False, True):
+            with self.subTest(front_overlap=front_overlap):
+                _LOGGED_OPT_HITS.discard("SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT")
+                current, alt = Mock(), Mock()
+                topk = (object(), object())
+                quantized = (Mock(), Mock())
+                shared = Mock()
+                shared_mlp = Mock(return_value=shared if front_overlap else hidden)
+                owner = SimpleNamespace(
+                    alt_stream=alt if front_overlap else None,
+                    _shared_experts_stream=None,
+                    _shared_experts_tp_group=None,
+                    use_latent_moe=True,
+                    _use_mega_moe=False,
+                    _sbo_shared_overlap=front_overlap,
+                    _shared_serial=False,
+                    _sail_shared_tp_comm_overlap=False,
+                    _shared_experts_tp_comm=False,
+                    _shared_experts_tp1=False,
+                    _ep_front_eligible=False,
+                    tp_size=1,
+                    _can_overlap_shared_experts_npu=Mock(return_value=False),
+                    _can_reuse_shared_fp8_quant=Mock(return_value=True),
+                    _ep_front=Mock(return_value=None),
+                    gate=Mock(),
+                    topk=Mock(return_value=topk),
+                    shared_experts=shared_mlp,
+                    _shared_mlp=shared_mlp,
+                    _forward_shared_experts=shared_mlp,
+                    routed_expert_down_proj=Mock(return_value=(latent, None)),
+                    experts=Mock(return_value=latent),
+                    _reduce_latent=lambda value: value,
+                    routed_expert_up_proj=Mock(return_value=(hidden, None)),
+                )
+                owner._ep_front_overlap = lambda *args, **kwargs: (
+                    KimiK3MoE._ep_front_overlap(owner, *args, **kwargs)
+                )
+                with (
+                    patch("sglang.srt.models.kimi_k3.is_sail", return_value=True),
+                    envs.SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT.override(True),
+                    patch("sglang.srt.models.kimi_k3._is_npu", False),
+                    patch("torch.cuda.current_stream", return_value=current),
+                    patch("torch.cuda.stream", side_effect=lambda _: nullcontext()),
+                    patch(
+                        "sglang.kernels.ops.quantization.fp8_kernel.sglang_per_token_quant_fp8",
+                        return_value=quantized,
+                    ) as quant,
+                    patch("sglang.srt.models.kimi_k3._add3", return_value=hidden),
+                    self.assertLogs("sglang.srt.models.kimi_k3", level="INFO") as logs,
+                ):
+                    KimiK3MoE._forward_unfused(owner, hidden, prefix_sum=None)
+                quant.assert_called_once()
+                self.assertTrue(torch.equal(quant.call_args.args[0], hidden))
+                self.assertIs(shared_mlp.call_args.args[0], quantized)
+                self.assertIs(
+                    owner.routed_expert_down_proj.call_args.args[0], quantized
+                )
+                self.assertEqual(
+                    sum(
+                        "[OPT_HIT] SGLANG_SAIL_MOE_REUSE_SHARED_FP8_QUANT" in msg
+                        for msg in logs.output
+                    ),
+                    1,
+                )
+                if front_overlap:
+                    for value in quantized:
+                        value.record_stream.assert_called_once_with(alt)
+                    current.wait_stream.assert_called_once_with(alt)
+                    current.wait_event.assert_called_once_with(
+                        alt.record_event.return_value
+                    )
+                    alt.wait_stream.assert_any_call(current)
 
 
 class _FP8LatentDown(torch.nn.Module):
