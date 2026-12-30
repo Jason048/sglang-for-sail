@@ -711,12 +711,16 @@ class StaticKVStorage:
         """At a request's finish: the tokens its slot's state lags behind the
         request (its replay ring's unflushed depth, 0 without one); the lag
         restarts at zero."""
-        write_pos = self._allocator.state.pool.replayssm_write_pos
+        pool = self._allocator.state.pool
+        write_pos = pool.replayssm_write_pos
         if write_pos is None:
             return 0
-        slot = self._allocator.state_ids(sub_pool).ids(slot)
-        lag = int(write_pos[slot].item())
-        write_pos[slot] = 0
+        from sglang.srt.mem_cache.memory_pool import _flush_pool_pending_kda
+
+        phys_slot = self._allocator.state_ids(sub_pool).ids(slot)
+        _flush_pool_pending_kda(pool, phys_slot)
+        lag = int(write_pos[phys_slot].item())
+        write_pos[phys_slot] = 0
         return lag
 
     def restart_replay(self, sub_pool: str, slots: torch.Tensor) -> None:

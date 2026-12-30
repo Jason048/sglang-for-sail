@@ -1250,6 +1250,13 @@ def commit_mamba_states_after_verify(
                 "request-scoped ring without rows"
             )
             ring_indices = state_slots.request_units[: replay_state_indices.shape[0]]
+        linear_backend = getattr(model_runner.attn_backend, "linear_attn_backend", None)
+        fm = getattr(linear_backend, "forward_metadata", None)
+        verify_batch_size = (
+            int(fm.mamba_cache_indices.numel())
+            if fm is not None and getattr(fm, "mamba_cache_indices", None) is not None
+            else int(replay_state_indices.numel())
+        )
         commit_kda_replayssm_after_verify(
             spec_state=spec_state,
             state_batch_indices=replay_state_indices,
@@ -1260,6 +1267,8 @@ def commit_mamba_states_after_verify(
             src_indices_raw=src_indices_raw,
             null_block_id=-1,  # SGLang: valid slots >= 0, padding == -1
             ring_indices=ring_indices,
+            verify_batch_size=verify_batch_size,
+            draft_token_num=draft_token_num,
         )
         return
 

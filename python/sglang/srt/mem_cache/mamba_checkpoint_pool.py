@@ -246,6 +246,9 @@ class MambaCheckpointPool:
     def store_from_active(self, active_mamba_pool, active_slots, ckpt_slots) -> None:
         """Quantize temporal + copy conv from the active pool into checkpoint slots
         (the radix donate / cache-store)."""
+        from sglang.srt.mem_cache.memory_pool import _flush_pool_pending_kda
+
+        _flush_pool_pending_kda(active_mamba_pool, active_slots, clear_slots=False)
         cache = active_mamba_pool.mamba_cache
         self.temporal.store_from_pool(cache.temporal, active_slots, ckpt_slots)
         for i, c in enumerate(self.conv):
@@ -254,6 +257,9 @@ class MambaCheckpointPool:
     def load_to_active(self, active_mamba_pool, ckpt_slots, active_slots) -> None:
         """Dequantize temporal + copy conv from checkpoint slots into the active pool
         (the cache-hit copy-on-write)."""
+        from sglang.srt.mem_cache.memory_pool import _flush_pool_pending_kda
+
+        _flush_pool_pending_kda(active_mamba_pool, active_slots, clear_slots=False)
         cache = active_mamba_pool.mamba_cache
         self.temporal.copy_to_pool(cache.temporal, ckpt_slots, active_slots)
         for i, c in enumerate(self.conv):

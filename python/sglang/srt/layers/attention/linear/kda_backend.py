@@ -17,7 +17,11 @@ from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     causal_conv1d_update,
 )
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBackendBase
+from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+    MambaAttnBackendBase,
+    _is_rewritten_idle_batch,
+    _is_unified_mamba_pool_guard,
+)
 from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillGraphMetadata,
     KDAPrefillTrackRows,
@@ -39,7 +43,7 @@ from sglang.srt.layers.attention.linear.utils import (
 )
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
-from sglang.srt.mem_cache.memory_pool import MambaPool
+from sglang.srt.mem_cache.memory_pool import MambaPool, _has_pending_kda_lazy_or_events
 from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu
 from sglang.srt.utils.device import is_gfx95_supported, is_sail
 from sglang.srt.utils.log_utils import print_info_once, rank0_log
@@ -1111,6 +1115,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
+        if (
+            is_sail()
+            and _has_pending_kda_lazy_or_events()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
+
+            wait_pending_kda_commit(
+                ssm_states.device, flush_lazy=True, temporal=ssm_states
+            )
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
 
@@ -1446,6 +1462,20 @@ class KDAAttnBackend(MambaAttnBackendBase):
         cache_indices = self.forward_metadata.mamba_cache_indices
 
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
+        if (
+            is_sail()
+            and _has_pending_kda_lazy_or_events()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
+
+            wait_pending_kda_commit(
+                mamba_cache_params.temporal.device,
+                flush_lazy=True,
+                temporal=mamba_cache_params.temporal,
+            )
         conv_states = mamba_cache_params.conv[0].transpose(-1, -2)
 
         ssm_states = mamba_cache_params.temporal
@@ -1700,6 +1730,18 @@ class KDAAttnBackend(MambaAttnBackendBase):
             retrieve_parent_token=retrieve_parent_token,
             replayssm_rawv=replayssm_rawv,
         ):
+            if (
+                is_sail()
+                and _has_pending_kda_lazy_or_events()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                    wait_pending_kda_commit,
+                )
+
+                wait_pending_kda_commit(
+                    ssm_states.device, flush_lazy=True, temporal=ssm_states
+                )
             return self._run_dspark_cutedsl_mtp(
                 layer=layer,
                 mixed_qkv=mixed_qkv,
@@ -1885,31 +1927,119 @@ class KDAAttnBackend(MambaAttnBackendBase):
         k = k.unflatten(-1, (-1, layer.head_k_dim)).unsqueeze(0)
         v = v.unflatten(-1, (-1, layer.head_v_dim)).unsqueeze(0)
 
-        core_attn_out = self.kernel_dispatcher.target_verify(
-            A_log=layer.A_log,
-            dt_bias=layer.dt_bias,
-            q=q,
-            k=k,
-            v=v,
-            a=a,
-            b=b,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
-            intermediate_states_buffer=intermediate_state_cache,
-            intermediate_state_indices=intermediate_state_indices,
-            cache_steps=draft_token_num,
-            retrieve_parent_token=retrieve_parent_token,
-            lower_bound=layer.lower_bound,
-            **ring_kwargs,
-            **self._flashinfer_verify_kwargs(
-                cache_indices=cache_indices,
-                scratch_rows=intermediate_state_indices,
-                query_start_loc=query_start_loc,
-                intermediate_state_cache=intermediate_state_cache,
+        sail_tc_wy_used = False
+        if is_sail() and replayssm_on and envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get():
+            from sglang.kernels.jit.kda_replayssm_ppu import (
+                can_use_sail_tc_wy_verify,
+            )
+            from sglang.kernels.jit.kda_replayssm_ppu import (
+                target_verify as sail_target_verify,
+            )
+
+            if can_use_sail_tc_wy_verify(
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                ssm_states=ssm_states,
+                rawv=replayssm_rawv,
+                rawk=replayssm_rawk,
+                g_ring=replayssm_g,
+                beta_ring=replayssm_beta,
                 draft_token_num=draft_token_num,
-            ),
-        )
+                lower_bound=layer.lower_bound,
+                retrieve_parent_token=retrieve_parent_token,
+            ):
+                is_unified_pool = _is_unified_mamba_pool_guard(
+                    self.state_pool, mamba_cache_params, self.req_to_token_pool
+                )
+                ring_idx = ring_kwargs.get("ring_indices")
+                core_attn_out = sail_target_verify(
+                    q=q,
+                    k=k,
+                    v=v,
+                    a=a,
+                    b=b,
+                    A_log=layer.A_log,
+                    dt_bias=layer.dt_bias,
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices[:batch_size],
+                    rawv=replayssm_rawv,
+                    rawk=replayssm_rawk,
+                    g_ring=replayssm_g,
+                    beta_ring=replayssm_beta,
+                    lower_bound=layer.lower_bound,
+                    ring_indices=(
+                        ring_idx[:batch_size] if ring_idx is not None else None
+                    ),
+                    query_start_loc=(
+                        query_start_loc[: batch_size + 1]
+                        if dense_token_indices is not None
+                        else None
+                    ),
+                    draft_token_num=draft_token_num,
+                    retrieve_parent_token=retrieve_parent_token,
+                    allow_lazy=(
+                        not is_unified_pool
+                        and dense_token_indices is None
+                        and ring_idx is None
+                        and not _is_rewritten_idle_batch(forward_batch)
+                    ),
+                )
+                sail_tc_wy_used = True
+
+        if not sail_tc_wy_used:
+            if (
+                is_sail()
+                and _has_pending_kda_lazy_or_events()
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                from sglang.kernels.jit.kda_replayssm_ppu import (
+                    is_lazy_verify_ring_mutated,
+                )
+                from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                    wait_pending_kda_commit,
+                )
+
+                if is_lazy_verify_ring_mutated(ssm_states.device, temporal=ssm_states):
+                    raise RuntimeError(
+                        "KDA lazy-commit generation mismatch: an earlier layer "
+                        "already ran fused lazy-verify and overwrote the ReplaySSM "
+                        "ring buffer, so a later layer cannot fall back and flush "
+                        "prior-generation pending commits."
+                    )
+                wait_pending_kda_commit(
+                    ssm_states.device, flush_lazy=True, temporal=ssm_states
+                )
+
+            core_attn_out = self.kernel_dispatcher.target_verify(
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                q=q,
+                k=k,
+                v=v,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                intermediate_states_buffer=intermediate_state_cache,
+                intermediate_state_indices=intermediate_state_indices,
+                cache_steps=draft_token_num,
+                retrieve_parent_token=retrieve_parent_token,
+                lower_bound=layer.lower_bound,
+                **ring_kwargs,
+                **self._flashinfer_verify_kwargs(
+                    cache_indices=cache_indices,
+                    scratch_rows=intermediate_state_indices,
+                    query_start_loc=query_start_loc,
+                    intermediate_state_cache=intermediate_state_cache,
+                    draft_token_num=draft_token_num,
+                ),
+            )
         if dense_token_indices is not None:
             # Kernel output is empty-allocated and the capped qsl skips the
             # uncovered tail rows; zero them so discarded pad hidden states
@@ -2265,6 +2395,12 @@ class KDAAttnBackend(MambaAttnBackendBase):
         """Check the fused dense KDA verify contract for PLA or CuTe DSL."""
         use_pla = is_sail() and envs.SGLANG_SAIL_PLA_CUDA.get()
         if use_pla:
+            if envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get():
+                print_info_once(
+                    "Both SGLANG_SAIL_KDA_VERIFY_TC_WY=1 and SGLANG_SAIL_PLA_CUDA=1 "
+                    "are set; honoring explicit SGLANG_SAIL_KDA_VERIFY_TC_WY=1 over PLA verify."
+                )
+                return False
             pool = self.state_pool
             if pool is not None and pool.replayssm_request_ring:
                 return False

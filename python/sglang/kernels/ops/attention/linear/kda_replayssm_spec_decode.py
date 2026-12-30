@@ -32,11 +32,218 @@ Linear chain only (dspark γ chain, topk<=1).
 
 from __future__ import annotations
 
+import logging
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+
+logger = logging.getLogger(__name__)
+_LOGGED_OPT_HITS: set[str] = set()
+_KDA_FUSED_LAZY_COMMIT_MIN_BS = 24
+
+
+def _peek_kda_state():
+    from sglang.srt.runtime_context import get_resources
+
+    return get_resources().sail_kda_replayssm_state
+
+
+def _get_kda_state():
+    from sglang.kernels.jit.kda_replayssm_ppu import get_kda_replayssm_state
+
+    return get_kda_replayssm_state()
+
+
+def kda_commit_overlap_enabled() -> bool:
+    from sglang.srt.environ import envs
+
+    return bool(envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get())
+
+
+def flush_pending_kda_commit(
+    device=None,
+    *,
+    temporal=None,
+    slots=None,
+) -> None:
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        flush_pending_kda_commit as _flush_pending_kda_commit,
+    )
+
+    _flush_pending_kda_commit(device, temporal=temporal, slots=slots)
+
+
+def drain_pending_kda_commit_events(device=None) -> None:
+    """Wait on any async KDA commit stream event without altering lazy-verify state."""
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    state = _peek_kda_state()
+    if state is None or not state.pending_commit_events:
+        return
+    from sglang.kernels.jit.kda_replayssm_ppu import _resolve_cuda_dev_idx
+
+    dev_idx = _resolve_cuda_dev_idx(device)
+    if dev_idx is not None:
+        ev = state.pending_commit_events.pop(dev_idx, None)
+        if ev is not None:
+            torch.cuda.current_stream(dev_idx).wait_event(ev)
+
+
+def _has_pending_kda_lazy_or_events() -> bool:
+    state = _peek_kda_state()
+    if state is None:
+        return False
+    return bool(
+        state.pending_commit_events
+        or any(state.has_pending_lazy_commit.values())
+        or any(state.last_verify_lazy.values())
+        or any(state.ring_mutated_by_lazy_verify.values())
+    )
+
+
+def wait_pending_kda_commit(
+    device=None,
+    *,
+    flush_lazy: bool = True,
+    mark_ring_mutated: bool = False,
+    temporal=None,
+    slots=None,
+) -> None:
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        return
+    drain_pending_kda_commit_events(device)
+    if flush_lazy and not _has_pending_kda_lazy_or_events():
+        return
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        clear_last_verify_lazy,
+    )
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        flush_pending_kda_commit as _flush_pending_kda_commit,
+    )
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        has_any_pending_lazy_commit,
+        set_last_verify_lazy,
+        set_ring_mutated_by_lazy_verify,
+    )
+
+    if flush_lazy:
+        if slots is not None:
+            if has_any_pending_lazy_commit():
+                _flush_pending_kda_commit(device, temporal=temporal, slots=slots)
+            return
+        if has_any_pending_lazy_commit():
+            _flush_pending_kda_commit(device, temporal=temporal)
+        clear_last_verify_lazy(device)
+        set_ring_mutated_by_lazy_verify(device, False)
+    else:
+        set_last_verify_lazy(device, True)
+        if mark_ring_mutated:
+            set_ring_mutated_by_lazy_verify(device, True)
+
+
+def _rollback_conv_windows(
+    spec_state,
+    state_batch_indices: torch.Tensor,
+    last_correct_step_indices: torch.Tensor,
+    mamba_track_indices: torch.Tensor | None = None,
+    mamba_steps_to_track: torch.Tensor | None = None,
+    src_indices_raw: torch.Tensor | None = None,
+) -> None:
+    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+        fused_conv_window_scatter_with_mask,
+    )
+
+    for conv_states, interm_conv in zip(
+        spec_state.conv, spec_state.intermediate_conv_window
+    ):
+        fused_conv_window_scatter_with_mask(
+            conv_states,
+            interm_conv,
+            state_batch_indices,
+            last_correct_step_indices,
+            src_indices_raw,
+        )
+        if mamba_track_indices is not None and mamba_steps_to_track is not None:
+            fused_conv_window_scatter_with_mask(
+                conv_states,
+                interm_conv,
+                mamba_track_indices,
+                mamba_steps_to_track,
+                src_indices_raw,
+            )
+
+
+def _launch_on_commit_stream(
+    device: torch.device,
+    tensors_to_record: tuple[torch.Tensor | None, ...],
+    fn,
+) -> None:
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    kda_state = _get_kda_state()
+    commit_stream = kda_state.commit_streams.get(dev_idx)
+    if commit_stream is None:
+        commit_stream = torch.cuda.Stream(device=device, priority=0)
+        kda_state.commit_streams[dev_idx] = commit_stream
+    cur_stream = torch.cuda.current_stream(dev_idx)
+    ev_ready = torch.cuda.Event()
+    ev_ready.record(cur_stream)
+    commit_stream.wait_event(ev_ready)
+    with torch.cuda.stream(commit_stream):
+        fn()
+    for t in tensors_to_record:
+        if t is not None:
+            t.record_stream(commit_stream)
+    ev_done = torch.cuda.Event()
+    ev_done.record(commit_stream)
+    kda_state.pending_commit_events[dev_idx] = ev_done
+
+
+def _launch_async_kda_rollback(
+    spec_state,
+    rollback_args,
+    *,
+    native_commit=None,
+    accept_lens=None,
+    ring_indices=None,
+    null_block_id: int = -1,
+) -> None:
+    if "SGLANG_SAIL_KDA_COMMIT_OVERLAP" not in _LOGGED_OPT_HITS:
+        _LOGGED_OPT_HITS.add("SGLANG_SAIL_KDA_COMMIT_OVERLAP")
+        logger.info("[OPT_HIT] SGLANG_SAIL_KDA_COMMIT_OVERLAP")
+    indices, _, tracks, steps = rollback_args
+    # Snapshot on the producer stream before handing allocator ownership to the commit stream.
+    conv_args = tuple(t.clone() if t is not None else None for t in rollback_args)
+    commit_args = (
+        tuple(
+            t.to(torch.int32).clone() if t is not None else None
+            for t in (indices, accept_lens, tracks, steps, ring_indices)
+        )
+        if native_commit is not None
+        else ()
+    )
+
+    def run():
+        if native_commit is not None:
+            native_commit(
+                spec_state.temporal,
+                spec_state.replayssm_rawv,
+                spec_state.replayssm_rawk,
+                spec_state.replayssm_g,
+                spec_state.replayssm_beta,
+                commit_args[0],
+                commit_args[1],
+                commit_args[2],
+                commit_args[3],
+                commit_args[4],
+                int(null_block_id),
+            )
+        _rollback_conv_windows(spec_state, *conv_args)
+
+    _launch_on_commit_stream(indices.device, commit_args + conv_args, run)
+
 
 # Measured on GB300 = 8, SM107 (VR200) = 16 (K=V=128); any BV keeps the fold
 # bit-identical, re-tune freely.
@@ -365,23 +572,148 @@ def commit_kda_replayssm_after_verify(
     src_indices_raw: torch.Tensor | None = None,
     null_block_id: int = -1,
     ring_indices: torch.Tensor | None = None,
+    verify_batch_size: int | None = None,
+    draft_token_num: int | None = None,
 ) -> None:
     """Fold each layer's accepted window into `temporal` and roll back conv.
 
     Single commit entry point shared by the generic spec_utils commit and the
     dspark/dflash direct `update_mamba_state_after_mtp_verify` path. The SSM state
     lives in the per-slot ring (written during verify); the fold replays the
-    accepted prefix into the fp32 checkpoint, so `temporal` stays current. Conv
+    accepted prefix into the checkpoint, so `temporal` stays current. Conv
     still needs its usual accept-rollback.
     """
     from sglang.kernels.jit.utils.common import is_sail_runtime as is_sail
     from sglang.srt.environ import envs
     from sglang.srt.utils.log_utils import print_info_once
 
+    rollback_args = (
+        state_batch_indices,
+        last_correct_step_indices,
+        mamba_track_indices,
+        mamba_steps_to_track,
+    )
+    is_unified_pool = bool(getattr(spec_state, "_is_unified_mamba_pool", False))
+    sail_active = is_sail()
+    rawv = getattr(spec_state, "replayssm_rawv", None)
+    rawk = getattr(spec_state, "replayssm_rawk", None)
+    g_ring = getattr(spec_state, "replayssm_g", None)
+    beta_ring = getattr(spec_state, "replayssm_beta", None)
+    if draft_token_num is None:
+        interm_conv = getattr(spec_state, "intermediate_conv_window", None)
+        if interm_conv and len(interm_conv) > 0 and interm_conv[0].ndim >= 3:
+            draft_token_num = int(interm_conv[0].shape[2])
+
+    use_fused_lazy = False
+    if (
+        sail_active
+        and rawv is not None
+        and not is_unified_pool
+        and ring_indices is None
+        and src_indices_raw is None
+        and null_block_id == -1
+        and state_batch_indices.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+    ):
+        from sglang.kernels.jit.kda_replayssm_ppu import (
+            can_use_fused_lazy_commit,
+            get_captured_graph_is_lazy,
+            get_last_verify_lazy,
+            is_lazy_verify_ring_mutated,
+        )
+
+        last_lazy = get_last_verify_lazy(state_batch_indices.device)
+        ring_mutated = is_lazy_verify_ring_mutated(
+            state_batch_indices.device, temporal=spec_state.temporal
+        )
+        if ring_mutated:
+            use_fused_lazy = True
+        else:
+            if last_lazy is None:
+                effective_bs = (
+                    int(verify_batch_size)
+                    if verify_batch_size is not None
+                    else int(state_batch_indices.numel())
+                )
+                captured_lazy = get_captured_graph_is_lazy(
+                    state_batch_indices.device, effective_bs
+                )
+                if captured_lazy is not None:
+                    bs_lazy_ok = captured_lazy
+                else:
+                    bs_lazy_ok = effective_bs >= _KDA_FUSED_LAZY_COMMIT_MIN_BS
+            else:
+                bs_lazy_ok = last_lazy
+            use_fused_lazy = bs_lazy_ok and can_use_fused_lazy_commit(
+                spec_state.temporal,
+                rawv,
+                rawk,
+                g_ring,
+                beta_ring,
+                draft_token_num=draft_token_num,
+            )
+
+    if use_fused_lazy:
+        from sglang.kernels.jit.kda_replayssm_ppu import record_pending_lazy_commit
+
+        if "SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT" not in _LOGGED_OPT_HITS:
+            _LOGGED_OPT_HITS.add("SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT")
+            logger.info("[OPT_HIT] SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT")
+        wait_pending_kda_commit(state_batch_indices.device, flush_lazy=False)
+        record_pending_lazy_commit(
+            temporal=spec_state.temporal,
+            rawv=rawv,
+            rawk=rawk,
+            g_ring=g_ring,
+            beta_ring=beta_ring,
+            indices=state_batch_indices,
+            accepts=accept_lens,
+            tracks=mamba_track_indices,
+            steps=mamba_steps_to_track,
+            max_steps=draft_token_num,
+        )
+        if kda_commit_overlap_enabled():
+            _launch_async_kda_rollback(spec_state, rollback_args)
+            return
+        _rollback_conv_windows(spec_state, *rollback_args)
+        return
+
+    if _has_pending_kda_lazy_or_events():
+        wait_pending_kda_commit(state_batch_indices.device, flush_lazy=True)
+
+    # Async raw-ring PPU commit overlap (works cleanly with BOTH PLA verify and
+    # TC-WY / Triton verify because all writers share v1.0.1's raw-ring ABI).
+    if (
+        sail_active
+        and not is_unified_pool
+        and kda_commit_overlap_enabled()
+        and src_indices_raw is None
+        and state_batch_indices.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        from sglang.kernels.jit.kda_replayssm_ppu import (
+            can_use_raw_ring_ppu_commit,
+            commit,
+        )
+
+        if can_use_raw_ring_ppu_commit(
+            spec_state.temporal, rawv, rawk, g_ring, beta_ring
+        ):
+            _launch_async_kda_rollback(
+                spec_state,
+                rollback_args,
+                native_commit=commit,
+                accept_lens=accept_lens,
+                ring_indices=ring_indices,
+                null_block_id=null_block_id,
+            )
+            return
+
     # Use the public PLA entry point for both exact fold and conv rollback.
     # Width-major conv pools are passed as views; no packing or copy-back.
     if (
-        is_sail()
+        sail_active
         and ring_indices is None
         and src_indices_raw is None
         and envs.SGLANG_SAIL_PLA_CUDA.get()
@@ -426,10 +758,6 @@ def commit_kda_replayssm_after_verify(
             "USE PPU SAIL CUDA PLA kernel: commit_kda_replayssm_after_verify (direct layout)"
         )
         return
-    from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
-        fused_conv_window_scatter_with_mask,
-    )
-
     L = spec_state.replayssm_rawv.shape[-2]
     num_k_heads = spec_state.replayssm_rawk.shape[2]
     commit_kda_replayssm_spec_all_layers(
@@ -450,21 +778,4 @@ def commit_kda_replayssm_after_verify(
     # Conv rollback + track-slot conv snapshot, per conv group (fold already did
     # the ssm side via HAS_TRACK). Loop mirrors the recurrent commit's zip; track
     # scatter is mask-gated (step -1 => skip).
-    for conv_states, interm_conv in zip(
-        spec_state.conv, spec_state.intermediate_conv_window
-    ):
-        fused_conv_window_scatter_with_mask(
-            conv_states,
-            interm_conv,
-            state_batch_indices,
-            last_correct_step_indices,
-            src_indices_raw,
-        )
-        if mamba_track_indices is not None and mamba_steps_to_track is not None:
-            fused_conv_window_scatter_with_mask(
-                conv_states,
-                interm_conv,
-                mamba_track_indices,
-                mamba_steps_to_track,
-                src_indices_raw,
-            )
+    _rollback_conv_windows(spec_state, *rollback_args, src_indices_raw)

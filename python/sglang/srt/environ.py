@@ -3120,6 +3120,13 @@ class Envs:
     SGLANG_SAIL_PLA_CUDA = EnvBoolWithAlias(
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
+    # SAIL SM89 KDA ReplaySSM optimizations (opt-in; default path unchanged):
+    # - VERIFY_TC_WY: raw-ring native split-BF16 TC-WY verify (mode 1).
+    # - FUSED_LAZY_COMMIT: defer/fuse KDA ReplaySSM commit (MIN_BS=24 + selective slot flush).
+    # - COMMIT_OVERLAP: run raw-ring KDA commit + conv rollback on a dedicated CUDA stream.
+    SGLANG_SAIL_KDA_VERIFY_TC_WY = EnvBool(False)
+    SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT = EnvBool(False)
+    SGLANG_SAIL_KDA_COMMIT_OVERLAP = EnvBool(False)
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.

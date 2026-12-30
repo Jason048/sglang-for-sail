@@ -1041,6 +1041,16 @@ class MambaComponent(TreeComponent):
         req.kv.mamba_prev_track_seqlen = tracked
         req.kv.mamba_last_track_seqlen = token_ids_len
 
+    def _flush_pending_kda_slots(self, slots: torch.Tensor) -> None:
+        from sglang.srt.mem_cache.memory_pool import _flush_pool_pending_kda
+
+        req_pool = self.cache.req_to_token_pool
+        _flush_pool_pending_kda(
+            getattr(req_pool, "mamba_pool", None),
+            slots,
+            slot_resolver=getattr(req_pool, "_resolve_kda_physical_slots", None),
+        )
+
     def prepare_for_caching_req(
         self,
         req: Req,
@@ -1101,6 +1111,7 @@ class MambaComponent(TreeComponent):
                 )
             else:
                 active_value = req.kv.mamba_pool_idx.unsqueeze(-1).clone()
+            self._flush_pending_kda_slots(active_value)
             if self._mamba_host_only_checkpoint():
                 self._stash_host_checkpoint_source(insert_params, active_value)
                 return cache_len
@@ -1131,6 +1142,7 @@ class MambaComponent(TreeComponent):
                     empty = int(src_slot.reshape(-1)[0].item()) < 0
                 if empty:
                     return 0
+                self._flush_pending_kda_slots(src_slot)
                 self._stash_host_checkpoint_source(insert_params, src_slot)
                 return cache_len
             # Donate the mamba index to the radix cache instead of copying.

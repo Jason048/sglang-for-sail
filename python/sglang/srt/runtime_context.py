@@ -709,6 +709,9 @@ class Resources(_FlagGroupBase):
     trace_level: Any = None
     # Attention-TP2 symmetric-memory push comm (sglang.srt.layers.attn_tp_push_comm).
     attn_tp_push_comm: Any = None
+    # SAIL SM89 KDA ReplaySSM lazy-commit scratch & async-commit stream registry
+    # (created lazily by kernels.jit.kda_replayssm_ppu; drained/cleared on reset).
+    sail_kda_replayssm_state: Any = None
 
 
 class LoRABatchLayout(Enum):
@@ -1878,6 +1881,9 @@ def reset_context() -> None:
     _CONTEXT._publish_role = None
     _CONTEXT.parallel._config = None
     _CONTEXT.parallel.clear_stamp()
+    sail_kda_state = _CONTEXT.resources.sail_kda_replayssm_state
+    if sail_kda_state is not None:
+        sail_kda_state.reset()
     _CONTEXT.flags = Flags()
     _CONTEXT.resources = Resources()
     _CONTEXT.forward = ForwardFlags()

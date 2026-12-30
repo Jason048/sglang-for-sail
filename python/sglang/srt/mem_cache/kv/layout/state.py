@@ -384,6 +384,10 @@ class StateView:
                 intermediate_conv_window=intermediate_conv_window,
                 **ring_fields,
             )
+        # Fail-closed marker: StateView backs Unified Memory Pool whose arena can
+        # relocate physical units via band relayout, so KDA lazy-commit stays off.
+        self._is_unified_mamba_pool = True
+        object.__setattr__(self.mamba_cache, "_is_unified_mamba_pool", True)
         self.mem_usage = arena.total_bytes / (1 << 30)
         logger.info(
             "State view %s over the KV arena: max_slots=%d, num_mamba_layers=%d",
@@ -415,6 +419,9 @@ class StateView:
     # -- slot operations, on physical slot ids and whole entries --
 
     def clear_slots(self, indices: torch.Tensor) -> None:
+        from sglang.srt.mem_cache.memory_pool import _flush_pool_pending_kda
+
+        _flush_pool_pending_kda(self, indices)
         # index_fill_, not `view[indices] = 0`: assigning a Python scalar
         # through an index tensor synchronizes the host.
         self._entry_words.index_fill_(0, indices.to(torch.int64), 0)
@@ -425,6 +432,9 @@ class StateView:
                 )
 
     def copy_from(self, src_indices: torch.Tensor, dst_indices: torch.Tensor) -> None:
+        from sglang.srt.mem_cache.memory_pool import _flush_pool_pending_kda
+
+        _flush_pool_pending_kda(self, clear_slots=False)
         # Whole entries through the band's unit copy: one word-wide launch,
         # with no entry-sized gathered temporary.
         if resolve_level() >= InvariantCheckLevel.WARN:
@@ -447,6 +457,9 @@ class StateView:
         self._arena.move_units(self._sub_pool_name, sink, sink)
 
     def get_cpu_copy(self, indices):
+        from sglang.srt.mem_cache.memory_pool import _flush_pool_pending_kda
+
+        _flush_pool_pending_kda(self, indices, clear_slots=False)
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -463,6 +476,9 @@ class StateView:
         return conv_cpu, temporal_cpu, extra_cpu
 
     def load_cpu_copy(self, mamba_cache_cpu, indices) -> None:
+        from sglang.srt.mem_cache.memory_pool import _flush_pool_pending_kda
+
+        _flush_pool_pending_kda(self, indices, clear_slots=False)
         if len(mamba_cache_cpu) == 3:
             conv_cpu, temporal_cpu, extra_cpu = mamba_cache_cpu
         else:

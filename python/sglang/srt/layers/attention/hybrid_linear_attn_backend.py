@@ -43,7 +43,11 @@ from sglang.srt.layers.attention.mamba.replay_state_indices_validator import (
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.mem_cache.kv.decl import STATE_PART
 from sglang.srt.mem_cache.kv.router import KVLayer
-from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool, MambaPool
+from sglang.srt.mem_cache.memory_pool import (
+    HybridReqToTokenPool,
+    MambaPool,
+    _has_pending_kda_lazy_or_events,
+)
 from sglang.srt.mem_cache.ple_state_pool import NGRAM_PART, SHORT_CONV_PART
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
@@ -82,6 +86,150 @@ _validate_mamba_replay_state_indices = (
 # use the portable form: a separate rounded multiply feeding an explicit fma.
 # Both are bit-exact against the verify kernel (H100 and MI325X).
 _REPLAY_USE_PTX = torch.version.hip is None
+
+
+def _is_rewritten_idle_batch(forward_batch: ForwardBatch) -> bool:
+    """Whether DP sync rewrote a logical IDLE batch for SSM verification."""
+    return (
+        getattr(forward_batch, "_original_forward_mode", None) == ForwardMode.IDLE
+        and not forward_batch.forward_mode.is_idle()
+    )
+
+
+def _is_unified_mamba_pool_guard(mamba_pool, mamba_cache, req_to_token_pool) -> bool:
+    """Fail closed under Unified Memory Pool or request-scoped ReplaySSM rings."""
+    req_state_slots = getattr(getattr(req_to_token_pool, "state", None), "slots", None)
+    return bool(
+        getattr(mamba_pool, "_is_unified_mamba_pool", False)
+        or getattr(mamba_cache, "_is_unified_mamba_pool", False)
+        or getattr(mamba_pool, "replayssm_request_ring", False)
+        or (
+            req_state_slots is not None
+            and type(req_state_slots).__name__ == "UnifiedMambaSlotAllocator"
+        )
+    )
+
+
+def _should_sync_kda_commit(
+    *, check_pending: bool = True, check_capturing: bool = False
+) -> bool:
+    if not is_sail():
+        return False
+    if check_capturing and not (
+        torch.cuda.is_available() and not torch.cuda.is_current_stream_capturing()
+    ):
+        return False
+    if (
+        envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+        or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+    ):
+        return True
+    return check_pending and _has_pending_kda_lazy_or_events()
+
+
+def _wait_kda_commit_for_batch(
+    eligible_fn,
+    forward_batch: ForwardBatch,
+    device,
+    *,
+    in_capture: bool = False,
+    check_captured_graph: bool = False,
+    check_pending: bool = True,
+    check_capturing: bool = False,
+) -> None:
+    if not _should_sync_kda_commit(
+        check_pending=check_pending, check_capturing=check_capturing
+    ):
+        return
+    from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+        wait_pending_kda_commit,
+    )
+
+    is_dense_verify = eligible_fn(
+        forward_batch,
+        in_capture=in_capture,
+        check_captured_graph=check_captured_graph,
+    )
+    captured_lazy = False
+    if check_captured_graph and not in_capture and is_dense_verify:
+        from sglang.kernels.jit.kda_replayssm_ppu import get_captured_graph_is_lazy
+
+        captured_lazy = (
+            get_captured_graph_is_lazy(device, int(forward_batch.batch_size)) is True
+        )
+    wait_pending_kda_commit(
+        device,
+        flush_lazy=not is_dense_verify,
+        mark_ring_mutated=captured_lazy,
+    )
+
+
+def _is_dense_target_verify(
+    forward_batch: ForwardBatch,
+    *,
+    in_capture: bool = False,
+    rewritten_idle: bool = False,
+    topk: int = 0,
+    state_pool=None,
+    req_to_token_pool=None,
+    device=None,
+    check_captured_graph: bool = False,
+) -> bool:
+    """Whether this batch will fuse pending KDA lazy-commits inside TC-WY verify."""
+    from sglang.kernels.jit.kda_replayssm_ppu import is_kda_lazy_verify_eligible
+
+    mamba_pool = (
+        state_pool
+        if state_pool is not None
+        else getattr(req_to_token_pool, "mamba_pool", None)
+    )
+    mamba_cache = (
+        getattr(mamba_pool, "mamba_cache", None) if mamba_pool is not None else None
+    )
+    if _is_unified_mamba_pool_guard(mamba_pool, mamba_cache, req_to_token_pool):
+        return False
+    ssm_states = (
+        getattr(mamba_cache, "temporal", None) if mamba_cache is not None else None
+    )
+    rawv = (
+        getattr(mamba_cache, "replayssm_rawv", None)
+        if mamba_cache is not None
+        else None
+    )
+    rawk = (
+        getattr(mamba_cache, "replayssm_rawk", None)
+        if mamba_cache is not None
+        else None
+    )
+    g_ring = (
+        getattr(mamba_cache, "replayssm_g", None) if mamba_cache is not None else None
+    )
+    beta_ring = (
+        getattr(mamba_cache, "replayssm_beta", None)
+        if mamba_cache is not None
+        else None
+    )
+    spec_info = getattr(forward_batch, "spec_info", None)
+    draft_token_num = getattr(spec_info, "draft_token_num", None)
+    return is_kda_lazy_verify_eligible(
+        batch_size=int(forward_batch.batch_size),
+        in_capture=in_capture,
+        rewritten_idle=rewritten_idle,
+        topk=topk,
+        is_target_verify=bool(forward_batch.forward_mode.is_target_verify()),
+        ragged_verify_layout=getattr(forward_batch, "ragged_verify_layout", None),
+        retrieve_parent_token=getattr(spec_info, "retrieve_parent_token", None),
+        ssm_states=ssm_states,
+        rawv=rawv,
+        rawk=rawk,
+        g_ring=g_ring,
+        beta_ring=beta_ring,
+        require_raw_ring=True,
+        draft_token_num=draft_token_num,
+        require_draft_token_num=True,
+        device=device,
+        check_captured_graph=check_captured_graph,
+    )
 
 
 class MambaAttnBackendBase(AttentionBackend):
@@ -484,11 +632,40 @@ class MambaAttnBackendBase(AttentionBackend):
             replayssm_force_flush=replayssm_force_flush,
         )
 
+    @property
+    def requires_eager_metadata(self) -> bool:
+        return _should_sync_kda_commit() or super().requires_eager_metadata
+
+    def _dense_target_verify_eligible(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        in_capture: bool = False,
+        check_captured_graph: bool = False,
+    ) -> bool:
+        return _is_dense_target_verify(
+            forward_batch,
+            in_capture=in_capture,
+            rewritten_idle=_is_rewritten_idle_batch(forward_batch),
+            topk=self.topk,
+            state_pool=getattr(self, "state_pool", None),
+            req_to_token_pool=self.req_to_token_pool,
+            device=self.device,
+            check_captured_graph=check_captured_graph,
+        )
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        _wait_kda_commit_for_batch(
+            self._dense_target_verify_eligible,
+            forward_batch,
+            self.device,
+            in_capture=in_capture,
+            check_captured_graph=not in_capture,
+        )
         self.forward_metadata = self._replay_metadata(
             forward_batch.batch_size,
             forward_batch.req_pool_indices,
@@ -504,6 +681,11 @@ class MambaAttnBackendBase(AttentionBackend):
         )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        _wait_kda_commit_for_batch(
+            self._dense_target_verify_eligible,
+            forward_batch,
+            self.device,
+        )
         self.forward_metadata = self._forward_metadata(forward_batch)
 
     def _prefill_has_initial_state(self, forward_batch: ForwardBatch) -> torch.Tensor:
@@ -1705,11 +1887,45 @@ class HybridLinearAttnBackend(AttentionBackend):
         assert layer_id is not None, "either layer or layer_id must be provided"
         return layer_id in self.full_attn_layers
 
+    @property
+    def requires_eager_metadata(self) -> bool:
+        return _should_sync_kda_commit() or super().requires_eager_metadata
+
+    def _linear_lazy_verify_eligible(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        in_capture: bool = False,
+        check_captured_graph: bool = False,
+    ) -> bool:
+        linear_backend = self.linear_attn_backend
+        state_pool = getattr(linear_backend, "state_pool", None)
+        req_pool = getattr(linear_backend, "req_to_token_pool", None) or getattr(
+            self, "req_to_token_pool", None
+        )
+        return _is_dense_target_verify(
+            forward_batch,
+            in_capture=in_capture,
+            rewritten_idle=self._is_rewritten_idle(forward_batch),
+            topk=getattr(linear_backend, "topk", 0),
+            state_pool=state_pool,
+            req_to_token_pool=req_pool,
+            device=getattr(linear_backend, "device", None),
+            check_captured_graph=check_captured_graph,
+        )
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        _wait_kda_commit_for_batch(
+            self._linear_lazy_verify_eligible,
+            forward_batch,
+            getattr(self.linear_attn_backend, "device", None),
+            in_capture=in_capture,
+            check_captured_graph=not in_capture,
+        )
         for attn_backend in self.attn_backend_list:
             attn_backend.init_forward_metadata_out_graph(
                 forward_batch, in_capture=in_capture
@@ -1744,10 +1960,7 @@ class HybridLinearAttnBackend(AttentionBackend):
     @staticmethod
     def _is_rewritten_idle(forward_batch: ForwardBatch) -> bool:
         """Whether DP sync rewrote a logical IDLE batch for SSM verification."""
-        return (
-            getattr(forward_batch, "_original_forward_mode", None) == ForwardMode.IDLE
-            and not forward_batch.forward_mode.is_idle()
-        )
+        return _is_rewritten_idle_batch(forward_batch)
 
     def linear_extend_in_graph(self) -> bool:
         """Whether the linear layers of the prefill being captured run inside
@@ -1773,6 +1986,15 @@ class HybridLinearAttnBackend(AttentionBackend):
     ) -> None:
         self.full_attn_backend.init_forward_metadata(forward_batch)
         if capture_metadata is not None:
+            if _should_sync_kda_commit(check_pending=False, check_capturing=True):
+                from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                    wait_pending_kda_commit,
+                )
+
+                wait_pending_kda_commit(
+                    getattr(self.linear_attn_backend, "device", None),
+                    flush_lazy=True,
+                )
             self.linear_attn_backend.refresh_prefill_graph_metadata(
                 capture_metadata, forward_batch
             )
@@ -1805,6 +2027,13 @@ class HybridLinearAttnBackend(AttentionBackend):
             # linear/mamba metadata (it requires query_start_loc).
             self.full_attn_backend.init_forward_metadata(forward_batch)
             return
+        _wait_kda_commit_for_batch(
+            self._linear_lazy_verify_eligible,
+            forward_batch,
+            getattr(self.linear_attn_backend, "device", None),
+            in_capture=False,
+            check_captured_graph=False,
+        )
         if self._is_rewritten_idle(forward_batch):
             # Hybrid speculative DP rewrites IDLE to TARGET_VERIFY so linear
             # ReplaySSM can participate in synchronization. The empty rank has no
@@ -1827,6 +2056,46 @@ class HybridLinearAttnBackend(AttentionBackend):
         return self.full_attn_backend.get_indexer_metadata(layer_id, forward_batch)
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if _should_sync_kda_commit():
+            from sglang.kernels.jit.kda_replayssm_ppu import (
+                clear_captured_graph_lazy_state,
+            )
+            from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+                wait_pending_kda_commit,
+            )
+
+            linear_dev = getattr(self.linear_attn_backend, "device", None)
+            wait_pending_kda_commit(linear_dev, flush_lazy=True)
+            clear_captured_graph_lazy_state(linear_dev)
+            # Pre-allocate static lazy-commit tables before CUDA Graph capture so
+            # captured verify_tc_wy_kernel instances bind the exact static pointers.
+            mamba_pool = getattr(
+                self.linear_attn_backend, "state_pool", None
+            ) or getattr(self.req_to_token_pool, "mamba_pool", None)
+            mamba_cache = getattr(mamba_pool, "mamba_cache", None)
+            rawv = getattr(mamba_cache, "replayssm_rawv", None)
+            is_unified_pool = _is_unified_mamba_pool_guard(
+                mamba_pool, mamba_cache, getattr(self, "req_to_token_pool", None)
+            )
+            if rawv is not None and not is_unified_pool:
+                from sglang.kernels.jit.kda_replayssm_ppu import (
+                    can_use_fused_lazy_commit,
+                    get_or_create_lazy_commit_table,
+                )
+
+                draft_num = max_num_tokens // max_bs if max_bs > 0 else None
+                if can_use_fused_lazy_commit(
+                    mamba_cache.temporal,
+                    rawv,
+                    getattr(mamba_cache, "replayssm_rawk", None),
+                    getattr(mamba_cache, "replayssm_g", None),
+                    getattr(mamba_cache, "replayssm_beta", None),
+                    draft_token_num=draft_num,
+                ):
+                    get_or_create_lazy_commit_table(
+                        mamba_cache.temporal,
+                        num_slots=mamba_cache.temporal.shape[1],
+                    )
         for attn_backend in self.attn_backend_list:
             attn_backend.init_cuda_graph_state(max_bs, max_num_tokens)
 
@@ -2092,6 +2361,13 @@ class HybridLinearAttnBackend(AttentionBackend):
                     "request-scoped ring without rows"
                 )
                 ring_indices = state_slots.request_units[:request_number]
+            fm = getattr(self.linear_attn_backend, "forward_metadata", None)
+            verify_batch_size = (
+                int(fm.mamba_cache_indices.numel())
+                if fm is not None
+                and getattr(fm, "mamba_cache_indices", None) is not None
+                else int(state_indices_tensor.numel())
+            )
             commit_kda_replayssm_after_verify(
                 spec_state=mamba_caches,
                 state_batch_indices=state_indices_tensor,
@@ -2102,6 +2378,7 @@ class HybridLinearAttnBackend(AttentionBackend):
                 src_indices_raw=src_indices_raw,
                 null_block_id=-1,
                 ring_indices=ring_indices,
+                verify_batch_size=verify_batch_size,
             )
             return
 

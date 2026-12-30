@@ -86,7 +86,13 @@ from sglang.srt.mem_cache.layout.token_major import (
 )
 from sglang.srt.mem_cache.utils import maybe_init_custom_mem_pool
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_exec, get_flags, get_parallel, get_platform
+from sglang.srt.runtime_context import (
+    get_exec,
+    get_flags,
+    get_parallel,
+    get_platform,
+    get_resources,
+)
 from sglang.srt.utils import (
     ceil_align,
     cpu_has_amx_support,
@@ -678,6 +684,7 @@ class MambaPool:
         replayssm_rawk: Optional[torch.Tensor] = None
         replayssm_beta: Optional[torch.Tensor] = None
         replayssm_cursor: Optional[torch.Tensor] = None
+        _is_unified_mamba_pool: bool = False
 
         def at_layer_idx(self, layer: int):
             kwargs = {}
@@ -685,8 +692,8 @@ class MambaPool:
             for f in fields(self):
                 name = f.name
                 v = getattr(self, name)
-                if v is None:
-                    kwargs[name] = None
+                if v is None or name == "_is_unified_mamba_pool":
+                    kwargs[name] = v
                 elif name in ("conv", "intermediate_conv_window"):
                     kwargs[name] = [conv[layer] for conv in v]
                 else:
@@ -698,7 +705,8 @@ class MambaPool:
             return sum(
                 get_tensor_size_bytes(getattr(self, f.name))
                 for f in dataclasses.fields(self)
-                if getattr(self, f.name) is not None
+                if f.name != "_is_unified_mamba_pool"
+                and getattr(self, f.name) is not None
             )
 
     @dataclass(frozen=True, kw_only=True)
@@ -1438,6 +1446,7 @@ class MambaPool:
 
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        _flush_pool_pending_kda(self, indices)
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
@@ -1487,6 +1496,22 @@ class MambaPool:
         caps the donate to the last flush boundary. The dst cursor is reset to 0
         (the copied checkpoint has no pending ring entries).
         """
+        if _has_pending_kda_lazy_or_events():
+            from sglang.kernels.jit.kda_replayssm_ppu import coerce_integer_slot_indices
+
+            src_s = coerce_integer_slot_indices(src_indices)
+            dst_s = coerce_integer_slot_indices(dst_indices)
+            sel_copy = (
+                torch.cat(
+                    [
+                        src_s.to(device=self.device, dtype=torch.int64),
+                        dst_s.to(device=self.device, dtype=torch.int64),
+                    ]
+                )
+                if (src_s is not None and dst_s is not None)
+                else None
+            )
+            _flush_pool_pending_kda(self, sel_copy, clear_slots=False)
         if self.replayssm_write_pos is not None and self.debug_memory_pool:
             # Debug-only (syncs): catch any copy of an active, un-flushed slot.
             src_wp = self.replayssm_write_pos[src_indices]
@@ -1518,6 +1543,7 @@ class MambaPool:
             sibling.copy_slots(src_indices, dst_indices)
 
     def get_cpu_copy(self, indices):
+        _flush_pool_pending_kda(self, indices, clear_slots=False)
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -1533,6 +1559,7 @@ class MambaPool:
         return conv_cpu, temporal_cpu
 
     def load_cpu_copy(self, mamba_cache_cpu, indices):
+        _flush_pool_pending_kda(self, indices, clear_slots=False)
         # The trailing element exists exactly when this instance registered siblings:
         # the pool that saved the copy is the pool that loads it.
         siblings_cpu = None
@@ -1558,6 +1585,7 @@ class MambaPool:
 
     _NON_TRANSFER_STATE_FIELDS = frozenset(
         {
+            "_is_unified_mamba_pool",
             "intermediate_ssm",
             "intermediate_conv_window",
             "intermediate_ssm_u",
@@ -1593,6 +1621,7 @@ class MambaPool:
 
     def get_contiguous_buf_infos(self):
         """Get transferable state buffer information for RDMA registration."""
+        _flush_pool_pending_kda(self)
         data_ptrs, data_lens, item_lens = [], [], []
 
         for _, state_tensor, _, _ in self._iter_transfer_state_entries():
@@ -1666,6 +1695,164 @@ class MambaPool:
 
     def get_kv_size_bytes(self):
         return self.mamba_cache.mem_usage_bytes()
+
+
+def _has_pending_kda_lazy_or_events() -> bool:
+    """O(1) guard avoiding imports or CUDA tensor work when KDA lazy commit is idle."""
+    if not is_sail():
+        return False
+    state = get_resources().sail_kda_replayssm_state
+    return state is not None and bool(
+        state.has_pending_lazy_commit or state.pending_commit_events
+    )
+
+
+def _flush_pending_kda_for_slot_op(
+    device,
+    *,
+    temporal: Optional[torch.Tensor] = None,
+    slots: Optional[Any] = None,
+    reset_all: bool = False,
+    clear_slots: bool = True,
+) -> bool:
+    """Flush pending lazy KDA commits before mamba/track slot lifecycle ops."""
+    state = get_resources().sail_kda_replayssm_state
+    if state is None:
+        return False
+    has_pending = bool(state.has_pending_lazy_commit)
+    has_events = bool(state.pending_commit_events)
+    if not reset_all and not has_pending and not has_events:
+        return False
+    from sglang.kernels.jit.kda_replayssm_ppu import (
+        clear_pending_lazy_commit_slots,
+        coerce_integer_slot_indices,
+        is_lazy_verify_ring_mutated,
+    )
+    from sglang.kernels.ops.attention.linear.kda_replayssm_spec_decode import (
+        drain_pending_kda_commit_events,
+        wait_pending_kda_commit,
+    )
+
+    if reset_all:
+        if has_pending or has_events:
+            if not is_lazy_verify_ring_mutated(device, temporal=temporal):
+                wait_pending_kda_commit(device, flush_lazy=True, temporal=temporal)
+            elif has_events:
+                drain_pending_kda_commit_events(device)
+        clear_pending_lazy_commit_slots(device, temporal=temporal, reset_all=True)
+        return has_pending or has_events
+    if slots is not None:
+        slot_tensor = coerce_integer_slot_indices(slots)
+        if slot_tensor is not None:
+            if slot_tensor.numel() == 0:
+                if has_events:
+                    drain_pending_kda_commit_events(device)
+                return has_events
+            wait_pending_kda_commit(
+                device, flush_lazy=True, temporal=temporal, slots=slot_tensor
+            )
+            if clear_slots:
+                clear_pending_lazy_commit_slots(
+                    device, temporal=temporal, slots=slot_tensor
+                )
+            return True
+    wait_pending_kda_commit(device, flush_lazy=True, temporal=temporal)
+    return True
+
+
+def _flush_pool_pending_kda(
+    pool,
+    slots: Optional[Any] = None,
+    *,
+    slot_resolver: Optional[Callable[[Any], Optional[torch.Tensor]]] = None,
+    clear_slots: bool = True,
+    reset_all: bool = False,
+) -> bool:
+    """Fast-guarded KDA flush for pool and storage callers; O(1) no-op when idle."""
+    if not _has_pending_kda_lazy_or_events():
+        return False
+    temporal = getattr(getattr(pool, "mamba_cache", None), "temporal", None)
+    if temporal is None:
+        return False
+    if slots is not None and slot_resolver is not None:
+        slots = slot_resolver(slots)
+    kwargs: Dict[str, Any] = {"temporal": temporal}
+    if reset_all:
+        kwargs["reset_all"] = True
+    elif slots is not None:
+        kwargs["slots"] = slots
+    if not clear_slots:
+        kwargs["clear_slots"] = False
+    return _flush_pending_kda_for_slot_op(temporal.device, **kwargs)
+
+
+def _translate_kda_slots(slot_vec, translate, device) -> Optional[torch.Tensor]:
+    try:
+        valid = slot_vec[slot_vec >= 0]
+        return translate(valid.to(device=device)) if valid.numel() else valid
+    except (RuntimeError, ValueError, TypeError) as exc:
+        logger.debug("KDA slot translation fallback: %s", exc)
+        return None
+
+
+class _LazyCommitSafeMambaSlotAllocator(MambaSlotAllocator):
+    """MambaSlotAllocator subclass that flushes and clears lazy KDA pending
+    entries on alloc/free/clear so freed or reused active/track slots can never
+    inherit stale pending_accept or pending_track metadata."""
+
+    def __init__(
+        self,
+        size: int,
+        device: str,
+        *,
+        temporal: Optional[torch.Tensor] = None,
+        clear_slots_in_table: bool = True,
+        slot_translator: Optional[Callable[[Any], Optional[torch.Tensor]]] = None,
+    ):
+        self._kda_flush_device = device
+        self._kda_temporal = temporal
+        self._kda_clear_slots = clear_slots_in_table
+        self._kda_slot_translator = slot_translator
+        super().__init__(size=size, device=device)
+
+    def _to_physical_slots(self, slots):
+        if self._kda_slot_translator is None:
+            return slots
+        return self._kda_slot_translator(slots)
+
+    def alloc(self, *args, **kwargs):
+        if not self._kda_clear_slots:
+            _flush_pending_kda_for_slot_op(
+                self._kda_flush_device,
+                temporal=self._kda_temporal,
+            )
+            return super().alloc(*args, **kwargs)
+        slots = super().alloc(*args, **kwargs)
+        if slots is not None:
+            _flush_pending_kda_for_slot_op(
+                self._kda_flush_device,
+                temporal=self._kda_temporal,
+                slots=self._to_physical_slots(slots),
+            )
+        return slots
+
+    def free(self, free_index, *args, **kwargs):
+        _flush_pending_kda_for_slot_op(
+            self._kda_flush_device,
+            temporal=self._kda_temporal,
+            slots=(
+                self._to_physical_slots(free_index) if self._kda_clear_slots else None
+            ),
+        )
+        return super().free(free_index, *args, **kwargs)
+
+    def clear(self, *args, **kwargs):
+        _flush_pending_kda_for_slot_op(
+            self._kda_flush_device,
+            temporal=self._kda_temporal,
+            reset_all=self._kda_clear_slots,
+        )
+        return super().clear(*args, **kwargs)
 
 
 class HybridReqToTokenPool(ReqToTokenPool):
@@ -1788,10 +1975,24 @@ class HybridReqToTokenPool(ReqToTokenPool):
             replayssm_request_ring=replayssm_request_ring,
             allocate_intermediate_ssm=allocate_intermediate_ssm,
         )
-        self.mamba_allocator = MambaSlotAllocator(
-            size=mamba_size,
-            device=device,
+        use_lazy_safe_alloc = is_sail() and (
+            envs.SGLANG_SAIL_KDA_FUSED_LAZY_COMMIT.get()
+            or envs.SGLANG_SAIL_KDA_COMMIT_OVERLAP.get()
+            or envs.SGLANG_SAIL_KDA_VERIFY_TC_WY.get()
         )
+        if use_lazy_safe_alloc:
+            self.mamba_allocator = _LazyCommitSafeMambaSlotAllocator(
+                size=mamba_size,
+                device=device,
+                temporal=self.mamba_pool.mamba_cache.temporal,
+                clear_slots_in_table=True,
+                slot_translator=self._resolve_kda_physical_slots,
+            )
+        else:
+            self.mamba_allocator = MambaSlotAllocator(
+                size=mamba_size,
+                device=device,
+            )
         self.mamba_map = {layer_id: i for i, layer_id in enumerate(mamba_layer_ids)}
 
         # Qwen4-Exp PLE side states; built disabled rather than None without a config,
@@ -1956,6 +2157,77 @@ class HybridReqToTokenPool(ReqToTokenPool):
         integrations outside sglang that call it (LMCache's sglang adapter)."""
         return mamba_indices
 
+    def _resolve_kda_physical_slots(self, slots) -> Optional[torch.Tensor]:
+        """Map virtual mamba slot IDs to physical KDA pending-table indices."""
+        from sglang.kernels.jit.kda_replayssm_ppu import coerce_integer_slot_indices
+
+        slot_vec = coerce_integer_slot_indices(slots)
+        if slot_vec is None or slot_vec.numel() == 0:
+            return slot_vec
+        state = getattr(self, "state", None)
+        alloc = getattr(state, "slots", None)
+        if alloc is None:
+            alloc = getattr(self, "mamba_allocator", None)
+        translate = getattr(alloc, "translate", None)
+        if not callable(translate):
+            if (
+                type(self).translate_mamba_indices
+                is HybridReqToTokenPool.translate_mamba_indices
+            ):
+                return slot_vec
+            translate = self.translate_mamba_indices
+        return _translate_kda_slots(slot_vec, translate, self.device)
+
+    def _collect_req_kda_slots(
+        self, req: Req, *, require_holds_mamba: bool = False
+    ) -> list[torch.Tensor]:
+        slots: list[torch.Tensor] = []
+        if req.kv.mamba_pool_idx is not None and (
+            not require_holds_mamba or req.kv.holds_mamba
+        ):
+            slots.append(
+                torch.as_tensor(
+                    req.kv.mamba_pool_idx, dtype=torch.int64, device=self.device
+                ).reshape(-1)
+            )
+        if req.kv.mamba_ping_pong_track_buffer is not None:
+            slots.append(
+                req.kv.mamba_ping_pong_track_buffer.to(
+                    dtype=torch.int64, device=self.device
+                ).reshape(-1)
+            )
+        return slots
+
+    def _flush_kda_slots(
+        self, slots: Optional[torch.Tensor] = None, *, reset_all: bool = False
+    ) -> None:
+        if not _has_pending_kda_lazy_or_events():
+            return
+        kwargs: Dict[str, Any] = {"temporal": self.mamba_pool.mamba_cache.temporal}
+        if reset_all:
+            kwargs["reset_all"] = True
+        elif slots is not None:
+            kwargs["slots"] = self._resolve_kda_physical_slots(slots)
+        _flush_pending_kda_for_slot_op(self.device, **kwargs)
+
+    def alloc(self, reqs: list[Req]) -> Optional[List[int]]:
+        if _has_pending_kda_lazy_or_events():
+            held_slots = [
+                s
+                for req in reqs
+                for s in self._collect_req_kda_slots(req, require_holds_mamba=True)
+            ]
+            if held_slots:
+                self._flush_kda_slots(torch.cat(held_slots))
+        return super().alloc(reqs)
+
+    def free(self, req: Req):
+        if _has_pending_kda_lazy_or_events():
+            req_slots = self._collect_req_kda_slots(req)
+            if req_slots:
+                self._flush_kda_slots(torch.cat(req_slots))
+        super().free(req)
+
     def get_mamba_ping_pong_other_idx(self, mamba_next_track_idx: int) -> int:
         if self.mamba_ping_pong_track_buffer_size == 2:
             return 1 - mamba_next_track_idx
@@ -2010,6 +2282,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
 
     def clear(self):
         logger.info("Reset HybridReqToTokenPool")
+        self._flush_kda_slots(reset_all=True)
         super().clear()
         self.state.clear()
         self.req_index_to_mamba_index_mapping.zero_()
