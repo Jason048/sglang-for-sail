@@ -120,7 +120,8 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for normal decode mode."""
-        max_len = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
+        metadata = self.decode_cuda_graph_metadata[bs]
+        max_len = self._graph_page_table_width(metadata)
         seq_lens = self._with_draft_chain(seq_lens)
 
         if (
@@ -243,7 +244,8 @@ class DeepseekSparseAttnBackendMTPPrecomputeMixin:
         seq_lens_cpu: torch.Tensor,
     ) -> PrecomputedMetadata:
         """Precompute metadata for target verify mode."""
-        max_seqlen_k = self.decode_cuda_graph_metadata[bs].page_table_1.shape[1]
+        metadata = self.decode_cuda_graph_metadata[bs]
+        max_seqlen_k = self._graph_page_table_width(metadata)
         seqlens_expanded_size = bs * self.speculative_num_draft_tokens
 
         if (

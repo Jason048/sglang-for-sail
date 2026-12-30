@@ -3129,6 +3129,9 @@ class Envs:
     SGLANG_DSA_DEQUANT_PAGED_FAST = EnvBool(False)
     # Enable NaN check on logits valid range before topk_transform (debug/diag).
     SGLANG_BF16_TOPK_DEBUG = EnvBool(False)
+    # Opt-in SAIL/PPU DSA decode BF16 paged TopK v2 and persistent verify metadata.
+    SGLANG_SAIL_DSA_SPLIT_TOPK_BF16 = EnvBool(False)
+    SGLANG_SAIL_DSA_PERSISTENT_METADATA = EnvBool(False)
 
 
 envs = Envs()

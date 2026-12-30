@@ -217,16 +217,30 @@ class DSATopKBackend(Enum):
         # exactly this case (see dsa_drop_wide_page_table), so once the shape
         # matches we commit to v2 and never silently fall back to the legacy
         # page_size=1 path from here.
+        sail_paged_bf16_v2 = (
+            is_sail()
+            and self.is_sgl_kernel()
+            and envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get()
+            and logits.dtype == torch.bfloat16
+            and logits.stride(1) == 1
+            and (logits.shape[0] <= 1 or logits.stride(0) % 8 == 0)
+            and logits.data_ptr() % 16 == 0
+        )
         if (
-            self.should_use_topk_v2()
+            (self.should_use_topk_v2() or sail_paged_bf16_v2)
             and topk_transform_method == TopkTransformMethod.PAGED
             and row_starts is None
             and batch_idx_list is None
             and 0 < topk <= 2048
+            and attn_metadata.real_page_table is not None
             and lengths.shape[0]
             == logits.shape[0]
             == attn_metadata.real_page_table.shape[0]
         ):
+            if sail_paged_bf16_v2:
+                return _topk_transform_v2_paged_bf16(
+                    logits, lengths, topk, attn_metadata
+                )
             if is_sail() and logits.dtype == torch.bfloat16:
                 logits = _sail_topk_fp32(logits)
             return _topk_transform_v2_paged(logits, lengths, topk, attn_metadata)
@@ -615,6 +629,29 @@ def _topk_transform_v2_paged(
     page_size = attn_metadata.page_size
     out = logits.new_empty((num_rows, topk), dtype=torch.int32)
     topk_transform_paged_v2(logits, lengths, page_table, out, page_size, plan)
+    return out
+
+
+def _topk_transform_v2_paged_bf16(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    topk: int,
+    attn_metadata,
+) -> torch.Tensor:
+    """Fused BF16 paged top-k + compact page-table transform on SAIL."""
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_paged_v2_bf16
+
+    num_rows = logits.shape[0]
+    if not (0 < topk <= 2048):
+        raise ValueError(f"v2 top-k supports 0 < topk <= 2048, got {topk=}")
+    out = logits.new_empty((num_rows, topk), dtype=torch.int32)
+    topk_transform_paged_v2_bf16(
+        logits,
+        lengths.to(torch.int32).contiguous(),
+        attn_metadata.real_page_table,
+        out,
+        attn_metadata.page_size,
+    )
     return out
 
 

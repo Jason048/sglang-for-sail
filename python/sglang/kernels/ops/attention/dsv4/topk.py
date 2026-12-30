@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -12,11 +13,15 @@ from sglang.kernels.jit.utils import (
     load_jit,
     make_cpp_args,
 )
+from sglang.kernels.jit.utils.common import is_sail_runtime
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_sail, is_xpu
 
 from .candidate_table import CANDIDATE_BLOCK_SIZE
 from .utils import make_name
+
+logger = logging.getLogger(__name__)
+_LOGGED_OPT_HITS: set[str] = set()
 
 
 @cache_once
@@ -94,6 +99,27 @@ def _jit_topk_v2_module(
         extra_cuda_cflags=extra_cuda_cflags,
         cuda_files=["deepseek_v4/topk_v2.cuh"],
         cuda_wrappers=wrappers,
+    )
+
+
+@cache_once
+def _jit_topk_v2_bf16_module():
+    if not is_sail():
+        raise RuntimeError("topk_v2_bf16 is only supported on SAIL/PPU")
+    mode = envs.SGLANG_TOPK_V2_MODE.get()
+    if mode not in (0, 1, 2):
+        raise ValueError(f"SGLANG_TOPK_V2_MODE must be 0, 1 or 2, got {mode}")
+    extra_cuda_cflags = [f"-DSGL_TOPK_MODE={mode}"]
+    if is_sail_runtime():
+        extra_cuda_cflags.append("--no-simt")
+    return load_jit(
+        make_name("topk_v2_bf16"),
+        f"mode{mode}",
+        extra_cuda_cflags=extra_cuda_cflags,
+        cuda_files=["deepseek_v4/topk_v2_bf16.cuh"],
+        cuda_wrappers=[
+            ("transform_paged", "BF16PagedTopKKernel::transform_paged"),
+        ],
     )
 
 
@@ -391,6 +417,26 @@ def topk_transform_paged_candidates_v2(
         overflow_rows,
         int(coarse_bits),
     )
+
+
+def topk_transform_paged_v2_bf16(
+    scores: torch.Tensor,
+    seq_lens: torch.Tensor,
+    page_tables: Optional[torch.Tensor],
+    out_page_indices: torch.Tensor,
+    page_size: int,
+) -> None:
+    """Select exact BF16 top-k on SAIL and map indices through the page table.
+
+    ``page_tables=None`` emits logical positions. Score rows must start at
+    16-byte aligned addresses with 16-byte aligned row strides. Each length must
+    be between zero and the score width, with enough pages to cover that length.
+    """
+    module = _jit_topk_v2_bf16_module()
+    if "SGLANG_SAIL_DSA_SPLIT_TOPK_BF16" not in _LOGGED_OPT_HITS:
+        _LOGGED_OPT_HITS.add("SGLANG_SAIL_DSA_SPLIT_TOPK_BF16")
+        logger.info("[OPT_HIT] SGLANG_SAIL_DSA_SPLIT_TOPK_BF16")
+    module.transform_paged(scores, seq_lens, page_tables, out_page_indices, page_size)
 
 
 def topk_transform_paged_v2(

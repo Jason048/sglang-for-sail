@@ -2440,16 +2440,31 @@ class DeepseekSparseAttnBackend(
         # (needs page_size=1 loc translation), and spec decoding (MTP precompute
         # fast-path + target-verify/draft-extend still consume the wide table).
         # Computed once from stable config; the graph is captured once per process.
+        _allow_dflash_drop_wide = (
+            _is_sail
+            and envs.SGLANG_SAIL_DSA_PERSISTENT_METADATA.get()
+            and get_spec().speculative_algorithm == "DFLASH"
+            and not isinstance(self, DeepseekSparseAttnMultiStepBackend)
+        )
+        _sail_bf16_paged_topk = (
+            _is_sail
+            and envs.SGLANG_SAIL_DSA_SPLIT_TOPK_BF16.get()
+            and self.dsa_topk_backend.is_sgl_kernel()
+            and bool(getattr(self, "dsa_fp4_index_k", False))
+        )
         self.dsa_drop_wide_page_table = (
             is_cuda()
             and not _is_hip
             and self.physical_page_size > 1
             and self.hisparse_coordinator is None
-            and not self.speculative_num_draft_tokens
+            and (not self.speculative_num_draft_tokens or _allow_dflash_drop_wide)
             # kpool's PAGED fused-topk mapping still reads page_table_1.
             and self.dsa_index_kpool <= 1
             and self.use_fused_topk
-            and self.dsa_topk_backend.should_use_topk_v2()
+            and (
+                self.dsa_topk_backend.should_use_topk_v2()
+                or (_allow_dflash_drop_wide and _sail_bf16_paged_topk)
+            )
             and self.dsa_index_topk is not None
             and 0 < self.dsa_index_topk <= 2048
         )
