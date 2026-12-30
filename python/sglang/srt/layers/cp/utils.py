@@ -30,6 +30,8 @@ from sglang.srt.layers.cp.base import (
 from sglang.srt.layers.cp.interleave import (
     InterleaveContextParallelMetadata,
     InterleaveCPStrategy,
+    all_gather_fp8_rank_major,
+    cp_rank_major_kda_enabled,
 )
 from sglang.srt.layers.cp.padding import pad_logical_token_to_physical
 from sglang.srt.layers.cp.zigzag import (
@@ -375,6 +377,46 @@ def cp_gather_full_sequence_states(sharded_states, forward_batch, stream=None):
     return strategy.gather_hidden_states(sharded_states, forward_batch, stream)
 
 
+def _validate_cp_gather_inputs(sharded_states, forward_batch):
+    if not is_cp_active(forward_batch):
+        raise RuntimeError("CP gather requires an active context-parallel batch.")
+    strategy = get_cp_strategy()
+    if strategy is None:
+        raise RuntimeError(
+            "CP gather requires an initialized context-parallel strategy."
+        )
+    if sharded_states is None:
+        raise ValueError("CP gather requires non-None sharded_states.")
+    if getattr(forward_batch, "attn_cp_metadata", None) is None:
+        raise RuntimeError("CP gather requires forward_batch.attn_cp_metadata.")
+    return strategy
+
+
+def cp_gather_full_sequence_states_fp8(
+    sharded_states, forward_batch, stream=None, *, return_bf16: bool = False
+):
+    """Gather CP-sharded states and produce sequence-order FP8 E4M3 activations."""
+    strategy = _validate_cp_gather_inputs(sharded_states, forward_batch)
+    fn = getattr(strategy, "gather_hidden_states_fp8", None)
+    if fn is not None:
+        return fn(sharded_states, forward_batch, stream, return_bf16=return_bf16)
+    from sglang.kernels.ops.quantization.fp8_kernel import sglang_per_token_quant_fp8
+
+    gathered = strategy.gather_hidden_states(sharded_states, forward_batch, stream)
+    fp8_pair = sglang_per_token_quant_fp8(gathered.contiguous())
+    if return_bf16:
+        return fp8_pair, gathered
+    return fp8_pair
+
+
+def cp_gather_rank_major_states_fp8(sharded_states, forward_batch, stream=None):
+    """Gather CP-sharded states as contiguous ``(x_q, x_scale)`` in rank-major CP order."""
+    strategy = _validate_cp_gather_inputs(sharded_states, forward_batch)
+    return strategy.gather_hidden_states_fp8_rank_major(
+        sharded_states, forward_batch, stream
+    )
+
+
 def cp_shard_position_ids(complete_position_ids: Any, forward_batch):
     assert is_cp_active(forward_batch)
     strategy = get_cp_strategy()
@@ -539,7 +581,12 @@ __all__ = [
     "is_cp_active",
     "is_mla_cp_enabled",
     "is_mla_cp_active",
+    "all_gather_fp8_rank_major",
     "cp_gather_after_forward",
+    "cp_gather_full_sequence_states",
+    "cp_gather_full_sequence_states_fp8",
+    "cp_gather_rank_major_states_fp8",
+    "cp_rank_major_kda_enabled",
     "cp_materialize_global_token_order",
     "cp_interleave_input_ids",
     "cp_shard_hidden_states",

@@ -22,13 +22,15 @@ def _interleave_rows_kernel(
 ):
     # 64-bit offsets: rows x width overflows int32 at long contexts.
     row = tl.program_id(0).to(tl.int64)
-    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    col = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
+    rank_rows_i64 = tl.cast(rank_rows, tl.int64)
+    input_rows_i64 = tl.cast(input_rows, tl.int64)
     if TO_RANK_MAJOR:
-        source = row % rank_rows * CP_SIZE + row // rank_rows
+        source = (row % rank_rows_i64) * CP_SIZE + (row // rank_rows_i64)
     else:
-        source = row % CP_SIZE * rank_rows + row // CP_SIZE
+        source = (row % CP_SIZE) * rank_rows_i64 + (row // CP_SIZE)
     value = tl.load(
-        X + source * WIDTH + col, (col < WIDTH) & (source < input_rows), other=0
+        X + source * WIDTH + col, (col < WIDTH) & (source < input_rows_i64), other=0
     )
     tl.store(Y + row * WIDTH + col, value, col < WIDTH)
 

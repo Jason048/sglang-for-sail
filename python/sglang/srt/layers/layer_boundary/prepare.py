@@ -578,6 +578,45 @@ def _then_attn_cp_gather(
     """DSA and MLA CP: complete this rank's shard, then gather the shards, of
     equal length, over the attention-CP group. The residual stays on the
     shard."""
+    quant_format = call.get("quant_format", "")
+    if quant_format in (
+        "sail_cp_fp8_rank_major",
+        "sail_cp_fp8_seq",
+        "sail_cp_fp8_seq_with_bf16",
+    ):
+        inner_call = {**call, "quant_format": ""}
+        hidden_states, residual = gather(
+            hidden_states,
+            residual,
+            forward_batch,
+            norm,
+            update=update,
+            cache=cache,
+            **inner_call,
+        )
+        if hidden_states.dtype == torch.bfloat16 and hidden_states.ndim == 2:
+            from sglang.srt.layers.cp.utils import (
+                cp_gather_full_sequence_states_fp8,
+                cp_gather_rank_major_states_fp8,
+            )
+
+            if quant_format == "sail_cp_fp8_rank_major":
+                return (
+                    cp_gather_rank_major_states_fp8(hidden_states, forward_batch),
+                    residual,
+                )
+            if quant_format == "sail_cp_fp8_seq":
+                return (
+                    cp_gather_full_sequence_states_fp8(hidden_states, forward_batch),
+                    residual,
+                )
+            return (
+                cp_gather_full_sequence_states_fp8(
+                    hidden_states, forward_batch, return_bf16=True
+                ),
+                residual,
+            )
+        return attn_cp_interleave_gather(hidden_states), residual
     hidden_states, residual = gather(
         hidden_states, residual, forward_batch, norm, update=update, cache=cache, **call
     )
@@ -647,6 +686,27 @@ def _no_quantized_read(quant_format: str, step: str) -> None:
 # The steps whose read is the last thing they do, on the rows the stage
 # computes: only they may quantize the input for the stage's first projection.
 _QUANTIZED_READ_STEPS = (_reduce_update_read, _update_read)
+
+
+def _step_is_attn_cp_gather(step) -> bool:
+    if isinstance(step, partial) and step.func is _move_before_read:
+        step = step.keywords.get("read_step")
+    return isinstance(step, partial) and step.func is _then_attn_cp_gather
+
+
+def boundary_uses_attn_cp_gather(boundary, forward_batch: ForwardBatch) -> bool:
+    """Whether ``boundary.prepare`` for ``forward_batch`` finishes with ``_then_attn_cp_gather``."""
+    entry = boundary.entry(forward_batch)
+    if entry.input_move is not None or not isinstance(entry.prepare, partial):
+        return False
+    step = entry.prepare.keywords.get("step")
+    written_step = entry.prepare.keywords.get("written_step")
+    completed_step = entry.prepare.keywords.get("completed_step")
+    return (
+        _step_is_attn_cp_gather(step)
+        and (written_step is None or _step_is_attn_cp_gather(written_step))
+        and (completed_step is None or _step_is_attn_cp_gather(completed_step))
+    )
 
 
 def reads_quantized(entry: EntryPath) -> bool:

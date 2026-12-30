@@ -3130,6 +3130,12 @@ class Envs:
     SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8 = EnvBool(False)
     # Quantize DFlash draft .mlp.{gate_up_proj,down_proj} to online FP8 W8A8 (keeps fc BF16).
     SGLANG_SAIL_DFLASH_MLP_W8A8 = EnvBool(False)
+    # Quantize local BF16 CP shard to packed FP8+scale before CP AllGather on SAIL.
+    SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER = EnvBool(False)
+    # Keep CP prefill FP8 AllGather outputs in rank-major order for KDA projections on SAIL.
+    SGLANG_SAIL_CP_RANK_MAJOR_KDA = EnvBool(False)
+    # Fuse KDA gated RMSNorm + CP sequence->interleave reorder + FP8 quantization for o_proj on SAIL.
+    SGLANG_SAIL_FUSE_KDA_GATE_NORM_INTERLEAVE_FP8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
     SGLANG_DSA_USE_DSV4_BF16_TOPK = EnvBool(True)

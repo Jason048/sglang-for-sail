@@ -32,6 +32,9 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.hardware_backend.sail.quantization.sail_online_w8a8_fp8 import (
+    linear_accepts_prequant_fp8,
+)
 from sglang.srt.layers import layernorm_sp, zero_copy_context
 from sglang.srt.layers.activation import SiluAndMul, SituAndMul
 from sglang.srt.layers.attention.dsa.utils import (
@@ -51,6 +54,10 @@ from sglang.srt.layers.cp.interleave import (
     cp_sequence_to_interleave_order,
     is_interleave_extend,
 )
+from sglang.srt.layers.cp.utils import (
+    cp_rank_major_kda_enabled,
+    is_cp_active,
+)
 from sglang.srt.layers.dcp.layout import set_dsa_shards_index_k
 from sglang.srt.layers.dcp.planner import prepare_decode_context_parallel_metadata
 from sglang.srt.layers.dp_attention import (
@@ -64,6 +71,7 @@ from sglang.srt.layers.layer_boundary import (
     declare_attn,
     declare_ffn,
 )
+from sglang.srt.layers.layer_boundary.prepare import boundary_uses_attn_cp_gather
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layer_boundary.residual.add_norm import (
@@ -3003,12 +3011,17 @@ class KimiK3DeltaAttention(nn.Module):
         self._kda_fused_decode_ready = True
 
     def forward_qkvbfg_fused(
-        self, hidden_states: torch.Tensor, defer_f_b: bool = False
+        self,
+        hidden_states: Optional[torch.Tensor],
+        defer_f_b: bool = False,
+        prequantized: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cp_rank_major_info: Optional[Tuple[int, int, int]] = None,
     ):
         if self.use_full_rank_gate:
-            is_prequant = isinstance(hidden_states, tuple)
+            lhs = prequantized if prequantized is not None else hidden_states
+            is_prequant = isinstance(lhs, tuple)
             if self._bfa_scale is not None and (
-                is_prequant or hidden_states.dtype == torch.bfloat16
+                is_prequant or (lhs is not None and lhs.dtype == torch.bfloat16)
             ):
                 from sglang.srt.hardware_backend.sail.quantization.sail_online_w8a8_fp8 import (
                     prepare_fp8_lhs,
@@ -3019,27 +3032,59 @@ class KimiK3DeltaAttention(nn.Module):
 
                 if getattr(self, "_bfa_sail_online_w8a8", False):
                     print_info_once("[OPT_HIT] SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8")
-                first = hidden_states[0] if is_prequant else hidden_states
+                first = lhs[0] if is_prequant else lhs
                 m_rows = first.numel() // first.shape[-1] if first.numel() else 0
                 fused = first.new_empty(
                     (m_rows, self._bfa_w.shape[0]), dtype=torch.bfloat16
                 )
                 if m_rows > 0:
                     gemm_nt_f8f8bf16(
-                        prepare_fp8_lhs(hidden_states),
+                        prepare_fp8_lhs(lhs),
                         (self._bfa_w, self._bfa_scale),
                         fused,
                     )
                 qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                 f_a_end = qkvg_end + self._bfa_fa_size
-                f_a = fused[:, qkvg_end:f_a_end].contiguous()
+                b_end = f_a_end + self._bfa_b_size
+                qkv = fused[:, :qkv_end]
+                g_proj_states = fused[:, qkv_end:qkvg_end]
+                f_a = fused[:, qkvg_end:f_a_end]
+                beta = fused[:, f_a_end:b_end]
+                if cp_rank_major_info is not None:
+                    print_info_once("[OPT_HIT] SGLANG_SAIL_CP_RANK_MAJOR_KDA")
+                    cp_size_rm, rank_rows_rm, total_tokens_rm = cp_rank_major_info
+                    from sglang.kernels.ops.memory.cp_fp8_allgather_ppu import (
+                        interleave_fa_beta_ppu,
+                        interleave_fa_beta_ppu_covered,
+                    )
+
+                    if interleave_fa_beta_ppu_covered(
+                        f_a, beta, cp_size_rm, rank_rows_rm, total_tokens_rm
+                    ):
+                        f_a, beta = interleave_fa_beta_ppu(
+                            f_a, beta, cp_size_rm, rank_rows_rm, total_tokens_rm
+                        )
+                    else:
+                        idx = torch.arange(total_tokens_rm, device=f_a.device)
+                        phys = (idx % cp_size_rm) * rank_rows_rm + (idx // cp_size_rm)
+                        f_a = f_a.index_select(0, phys)
+                        beta = beta.index_select(0, phys)
+                    if qkv.is_cuda:
+                        from sglang.kernels.ops.memory.interleave_rows import (
+                            interleave_rows,
+                        )
+
+                        qkv = interleave_rows(
+                            qkv.contiguous(), cp_size_rm, total_tokens_rm
+                        )
+                    else:
+                        idx = torch.arange(total_tokens_rm, device=qkv.device)
+                        phys = (idx % cp_size_rm) * rank_rows_rm + (idx // cp_size_rm)
+                        qkv = qkv.index_select(0, phys)
+                else:
+                    f_a = f_a.contiguous()
                 forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
-                return (
-                    fused[:, :qkv_end],
-                    fused[:, f_a_end : f_a_end + self._bfa_b_size],
-                    forget_gate,
-                    fused[:, qkv_end:qkvg_end],
-                )
+                return qkv, beta, forget_gate, g_proj_states
             if self._bfa_w is not None and self._bfa_scale is None:
                 w = self._bfa_w
                 n_fa, n_b = self._bfa_fa_size, self._bfa_b_size
@@ -3109,7 +3154,9 @@ class KimiK3DeltaAttention(nn.Module):
                     cur.wait_stream(alt)
                     return qkv, beta, forget_gate, g_proj_states
 
-                qkv, g_proj_states = _qkvg_forward(self, hidden_states)
+                qkv, g_proj_states = _qkvg_forward(
+                    self, prequantized if prequantized is not None else hidden_states
+                )
                 bfa = gemm(hidden_states, w)
                 forget_gate = (
                     bfa[..., :n_fa]
@@ -3118,7 +3165,9 @@ class KimiK3DeltaAttention(nn.Module):
                 )
                 beta = bfa[..., n_fa : n_fa + n_b]
             else:
-                qkv, g_proj_states = _qkvg_forward(self, hidden_states)
+                qkv, g_proj_states = _qkvg_forward(
+                    self, prequantized if prequantized is not None else hidden_states
+                )
                 beta = self.b_proj(hidden_states)[0]
                 f_a = self.f_a_proj(hidden_states)[0]
                 forget_gate = f_a if defer_f_b else self.f_b_proj(f_a)[0]
@@ -3133,21 +3182,41 @@ class KimiK3DeltaAttention(nn.Module):
     def forward_pre_o_proj(
         self,
         *,
-        hidden_states: torch.Tensor,
+        hidden_states: Optional[torch.Tensor],
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
-    ) -> torch.Tensor:
-        # Under interleave prefill CP the boundary hands the CP shards
-        # gathered rank-major; the recurrence needs sequence order.
-        gathered_rows = hidden_states.shape[0]
-        hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+        prequantized_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cp_rank_major_info: Optional[Tuple[int, int, int]] = None,
+    ):
+        cp_active = is_cp_active(forward_batch)
+        cp_interleave = cp_active and is_interleave_extend(forward_batch)
+        if prequantized_input is not None:
+            if cp_rank_major_info is not None:
+                gathered_rows = cp_rank_major_info[0] * cp_rank_major_info[1]
+            elif cp_interleave:
+                cp_meta = forward_batch.attn_cp_metadata
+                gathered_rows = get_parallel().attn_cp_size * max(
+                    cp_meta.per_rank_actual_token
+                )
+            else:
+                gathered_rows = prequantized_input[0].shape[0]
+        else:
+            # Under interleave prefill CP the boundary hands the CP shards
+            # gathered rank-major; the recurrence needs sequence order.
+            gathered_rows = hidden_states.shape[0]
+            hidden_states = cp_interleave_to_sequence_order(
+                hidden_states, forward_batch
+            )
         defer_f_b = (
             self._kda_hip_fused_decode_ready and forward_batch.forward_mode.is_decode()
         )
         if self.do_fuse_qkvbfg or self.use_full_rank_gate:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
-                hidden_states, defer_f_b=defer_f_b
+                hidden_states,
+                defer_f_b=defer_f_b,
+                prequantized=prequantized_input,
+                cp_rank_major_info=cp_rank_major_info,
             )
         else:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg(
@@ -3188,6 +3257,46 @@ class KimiK3DeltaAttention(nn.Module):
             self.attn._k3_deferred_f_b = False
         if not fused_onorm:
             norm_gate = g_proj_states.unflatten(-1, (-1, self.head_dim))
+            if (
+                cp_interleave
+                and is_sail()
+                and envs.SGLANG_SAIL_FUSE_KDA_GATE_NORM_INTERLEAVE_FP8.get()
+                and not get_forward().sp_active
+                and linear_accepts_prequant_fp8(self.o_proj)
+                and core_attn_out.ndim == 4
+                and core_attn_out.shape[0] == 1
+                and forward_batch.attn_cp_metadata.gather_index is None
+            ):
+                from sglang.kernels.ops.attention.fla.kda_gate_norm_interleave_fp8_ppu import (
+                    kda_gate_norm_interleave_fp8_covered,
+                    kda_gate_norm_interleave_fp8_ppu,
+                )
+
+                cp_size = get_parallel().attn_cp_size
+                x_3d = core_attn_out.squeeze(0)
+                g_rm = cp_rank_major_info is not None
+                if kda_gate_norm_interleave_fp8_covered(
+                    x_3d,
+                    norm_gate,
+                    self.o_norm.weight,
+                    cp_size,
+                    gathered_rows,
+                    g_rank_major=g_rm,
+                ):
+                    return kda_gate_norm_interleave_fp8_ppu(
+                        x_3d,
+                        norm_gate,
+                        self.o_norm.weight,
+                        self.o_norm.eps,
+                        cp_size,
+                        gathered_rows,
+                        g_rank_major=g_rm,
+                    )
+            if cp_rank_major_info is not None:
+                cp_size_rm, rank_rows_rm, total_tokens_rm = cp_rank_major_info
+                idx = torch.arange(total_tokens_rm, device=norm_gate.device)
+                phys = (idx % cp_size_rm) * rank_rows_rm + (idx // cp_size_rm)
+                norm_gate = norm_gate.index_select(0, phys)
             core_attn_out = self.o_norm(core_attn_out, norm_gate)
         core_attn_out = core_attn_out.squeeze(0).flatten(-2)
         # Back to the boundary's interleave rows before o_proj, whose input is
@@ -3198,21 +3307,33 @@ class KimiK3DeltaAttention(nn.Module):
 
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Optional[torch.Tensor],
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        prequantized_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cp_rank_major_info: Optional[Tuple[int, int, int]] = None,
     ) -> torch.Tensor:
         core_attn_out = self.forward_pre_o_proj(
             hidden_states=hidden_states,
             positions=positions,
             forward_batch=forward_batch,
             zero_allocator=zero_allocator,
+            prequantized_input=prequantized_input,
+            cp_rank_major_info=cp_rank_major_info,
         )
         if self._o_proj_out_buffer is not None:
-            out = self._o_proj_out_buffer.rows(
-                core_attn_out.shape[0], core_attn_out.dtype
+            out_rows = (
+                core_attn_out[0].shape[0]
+                if isinstance(core_attn_out, tuple)
+                else core_attn_out.shape[0]
             )
+            out_dtype = (
+                torch.bfloat16
+                if isinstance(core_attn_out, tuple)
+                else core_attn_out.dtype
+            )
+            out = self._o_proj_out_buffer.rows(out_rows, out_dtype)
             partial, _ = self.o_proj(core_attn_out, output_tensor=out)
             return partial
         return self.o_proj(core_attn_out)[0]
@@ -3441,12 +3562,17 @@ class KimiK3MLAAttention(DeepseekV2AttentionMLA):
     def _fork_output_gate(self, hidden_states: torch.Tensor) -> None:
         """Fork early, but record the gate after attention to limit replay streams."""
         self._gate_pending_stream = None
+        rows = (
+            hidden_states[0].shape[0]
+            if isinstance(hidden_states, tuple)
+            else hidden_states.shape[0]
+        )
         if (
             self._gate_alt_stream is not None
             and get_is_capture_mode()
             # Keep the fork and join within one capture segment.
             and not is_in_breakable_cuda_graph()
-            and (0 < hidden_states.shape[0] <= self._gate_bs_limit)
+            and (0 < rows <= self._gate_bs_limit)
         ):
             alt = self._gate_alt_stream
             alt.wait_stream(torch.cuda.current_stream())
@@ -3832,16 +3958,25 @@ class KimiK3DecoderLayer(nn.Module):
 
     def _run_self_attn(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Optional[torch.Tensor],
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
         after_gather: Optional[Callable[[], None]] = None,
+        prequantized_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cp_rank_major_info: Optional[Tuple[int, int, int]] = None,
     ) -> torch.Tensor:
         if not get_forward().sp_active:
             if after_gather is not None:
                 after_gather()
-            return self._attend(hidden_states, positions, forward_batch, zero_allocator)
+            return self._attend(
+                hidden_states,
+                positions,
+                forward_batch,
+                zero_allocator,
+                prequantized_input=prequantized_input,
+                cp_rank_major_info=cp_rank_major_info,
+            )
         # Attention takes every row, and its output is a TP-partial sum.
         rows = k3_sp_collective.sp_all_gather(
             hidden_states, layernorm_sp.sp_num_tokens(), buffer=self._sp_gather_buffer
@@ -3854,10 +3989,12 @@ class KimiK3DecoderLayer(nn.Module):
 
     def _attend(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: Optional[torch.Tensor],
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         zero_allocator: BumpAllocator,
+        prequantized_input: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        cp_rank_major_info: Optional[Tuple[int, int, int]] = None,
     ) -> torch.Tensor:
         # DP attention: idle ranks (padded to the global shape) have no
         # attention metadata; pass hidden_states through shape-preserving
@@ -3868,7 +4005,7 @@ class KimiK3DecoderLayer(nn.Module):
         if forward_batch.forward_mode.is_idle() or (
             original_mode is not None and original_mode.is_idle()
         ):
-            return hidden_states
+            return hidden_states if hidden_states is not None else prequantized_input[0]
 
         # MLA layers with q_lora_rank read their latent inputs from the
         # attention-TP context.
@@ -3879,15 +4016,33 @@ class KimiK3DecoderLayer(nn.Module):
 
         qkv_latent_func = getattr(self.self_attn, "prepare_qkv_latent", None)
         if qkv_latent_func is not None:
-            attn_inputs = AttentionInputs(hidden_states, forward_batch, qkv_latent_func)
+            latent_input = (
+                prequantized_input if prequantized_input is not None else hidden_states
+            )
+            attn_inputs = AttentionInputs(latent_input, forward_batch, qkv_latent_func)
             get_attn_tp_context().set_attn_inputs(attn_inputs)
 
-        result = self.self_attn(
-            hidden_states=hidden_states,
-            positions=positions,
-            forward_batch=forward_batch,
-            zero_allocator=zero_allocator,
-        )
+        if isinstance(self.self_attn, KimiK3DeltaAttention) and (
+            prequantized_input is not None or cp_rank_major_info is not None
+        ):
+            result = self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+                prequantized_input=prequantized_input,
+                cp_rank_major_info=cp_rank_major_info,
+            )
+        else:
+            attn_hidden = (
+                hidden_states if hidden_states is not None else prequantized_input
+            )
+            result = self.self_attn(
+                hidden_states=attn_hidden,
+                positions=positions,
+                forward_batch=forward_batch,
+                zero_allocator=zero_allocator,
+            )
         if isinstance(result, tuple):
             result = result[0]
 
@@ -3898,6 +4053,119 @@ class KimiK3DecoderLayer(nn.Module):
             forward_batch, self.next_full_attention_layer_id
         )
         return result
+
+    def _select_sail_attn_prepare_format(
+        self, forward_batch: ForwardBatch
+    ) -> Tuple[str, Optional[Tuple[int, int, int]]]:
+        """Select optional SAIL quant-before-AG format for attention ``attn_boundary.prepare``."""
+        quant_before_ag = envs.SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER.get()
+        rank_major_kda = envs.SGLANG_SAIL_CP_RANK_MAJOR_KDA.get()
+        if not (quant_before_ag or rank_major_kda):
+            return "", None
+        if (
+            not is_sail()
+            or get_forward().sp_active
+            or not is_cp_active(forward_batch)
+            or not is_interleave_extend(forward_batch)
+            or getattr(forward_batch.attn_cp_metadata, "graph_num_tokens", None)
+            is not None
+            or is_in_breakable_cuda_graph()
+            or not boundary_uses_attn_cp_gather(self.attn_boundary, forward_batch)
+        ):
+            return "", None
+
+        attn = self.self_attn
+        if isinstance(attn, KimiK3DeltaAttention):
+            if not attn.use_full_rank_gate:
+                return "", None
+            if (
+                getattr(attn, "_bfa_w", None) is not None
+                and getattr(attn, "_bfa_scale", None) is not None
+            ):
+                cp_meta = forward_batch.attn_cp_metadata
+                cp_size_rm = get_parallel().attn_cp_size
+                rank_rows_rm = max(cp_meta.per_rank_actual_token)
+                total_tokens_rm = int(cp_meta.total_seq_lens)
+                real_tok_cpu = getattr(
+                    forward_batch, "global_num_token_non_padded_cpu", None
+                )
+                use_cp_rm = (
+                    cp_rank_major_kda_enabled()
+                    and cp_size_rm > 1
+                    and cp_meta.gather_index is None
+                    and linear_accepts_prequant_fp8(attn.o_proj)
+                    and (
+                        real_tok_cpu is None
+                        or real_tok_cpu >= cp_size_rm * rank_rows_rm
+                    )
+                )
+                if use_cp_rm:
+                    return (
+                        "sail_cp_fp8_rank_major",
+                        (cp_size_rm, rank_rows_rm, total_tokens_rm),
+                    )
+                if quant_before_ag:
+                    return "sail_cp_fp8_seq", None
+                return "", None
+            if (
+                quant_before_ag
+                and not getattr(attn, "_qkvg_gate_float_shard", False)
+                and linear_accepts_prequant_fp8(getattr(attn, "fused_qkvg_proj", None))
+            ):
+                return "sail_cp_fp8_seq_with_bf16", None
+            return "", None
+
+        if isinstance(attn, KimiK3MLAAttention) and quant_before_ag:
+            if hasattr(attn, "q_a_proj"):
+                qkv_a_ok = linear_accepts_prequant_fp8(
+                    attn.q_a_proj
+                ) and linear_accepts_prequant_fp8(
+                    getattr(attn, "kv_a_proj_with_mqa", None)
+                )
+            elif hasattr(attn, "fused_qkv_a_proj_with_mqa"):
+                qkv_a_ok = linear_accepts_prequant_fp8(attn.fused_qkv_a_proj_with_mqa)
+            else:
+                qkv_a_ok = linear_accepts_prequant_fp8(
+                    getattr(attn, "q_proj", None)
+                ) and linear_accepts_prequant_fp8(
+                    getattr(attn, "kv_a_proj_with_mqa", None)
+                )
+            if not qkv_a_ok:
+                return "", None
+            needs_bf16 = getattr(attn, "indexer", None) is not None or (
+                getattr(attn, "use_output_gate", False)
+                and not linear_accepts_prequant_fp8(getattr(attn, "g_proj", None))
+            )
+            return ("sail_cp_fp8_seq_with_bf16" if needs_bf16 else "sail_cp_fp8_seq"), (
+                None
+            )
+
+        return "", None
+
+    def _select_sail_ffn_prepare_format(self, forward_batch: ForwardBatch) -> str:
+        """Select optional SAIL rank-major FP8 gather for dense ``KimiK3MLP`` under CP."""
+        if not (
+            envs.SGLANG_SAIL_CP_RANK_MAJOR_KDA.get()
+            or envs.SGLANG_SAIL_CP_QUANT_BEFORE_ALLGATHER.get()
+        ):
+            return ""
+        if not (
+            is_sail()
+            and isinstance(self.mlp, KimiK3MLP)
+            and is_cp_active(forward_batch)
+            and is_interleave_extend(forward_batch)
+            and forward_batch.attn_cp_metadata.gather_index is None
+            and getattr(forward_batch.attn_cp_metadata, "graph_num_tokens", None)
+            is None
+            and not is_in_breakable_cuda_graph()
+            and self.mlp.gate_up_proj.bias is None
+            and self.mlp.down_proj.bias is None
+            and linear_accepts_prequant_fp8(self.mlp.gate_up_proj)
+            and not get_forward().sp_active
+            and boundary_uses_attn_cp_gather(self.ffn_boundary, forward_batch)
+        ):
+            return ""
+        return "sail_cp_fp8_rank_major"
 
     def forward(
         self,
@@ -3921,20 +4189,41 @@ class KimiK3DecoderLayer(nn.Module):
                 after_gather = functools.partial(dwdp.on_layer_start, self.layer_idx)
             else:
                 dwdp.on_layer_start(self.layer_idx)
-        hidden_states = self.attn_boundary.prepare(
-            hidden_states, forward_batch, capture_gathered=capture_gathered
+        attn_quant_format, cp_rank_major_info = self._select_sail_attn_prepare_format(
+            forward_batch
         )
+        attn_in = self.attn_boundary.prepare(
+            hidden_states,
+            forward_batch,
+            capture_gathered=capture_gathered,
+            quant_format=attn_quant_format,
+        )
+        prequantized_attn_in = None
+        if isinstance(attn_in, tuple):
+            if len(attn_in) == 2 and isinstance(attn_in[0], tuple):
+                prequantized_attn_in, hidden_states = attn_in
+            else:
+                prequantized_attn_in = attn_in
+                hidden_states = None
+        else:
+            hidden_states = attn_in
+            cp_rank_major_info = None
         hidden_states = self._run_self_attn(
             hidden_states,
             positions,
             forward_batch,
             zero_allocator,
             after_gather=after_gather,
+            prequantized_input=prequantized_attn_in,
+            cp_rank_major_info=cp_rank_major_info,
         )
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         if dwdp is not None and dwdp.waits_for_issued(num_tokens):
             dwdp.on_attn_end(self.layer_idx)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        ffn_quant_format = self._select_sail_ffn_prepare_format(forward_batch)
+        hidden_states = self.ffn_boundary.prepare(
+            hidden_states, forward_batch, quant_format=ffn_quant_format
+        )
         if isinstance(self.mlp, KimiK3MoE) and self.mlp._use_mega_moe:
             if is_interleave_extend(forward_batch):
                 from sglang.srt.layers.cp.base import get_cp_strategy
