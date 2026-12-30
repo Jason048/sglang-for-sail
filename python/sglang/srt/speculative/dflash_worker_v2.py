@@ -924,20 +924,42 @@ class DFlashWorkerV2(BaseSpecWorker):
             and not self._block_verification
             and SIMULATE_ACC_LEN <= 0
         ):
-            from sglang.srt.hardware_backend.sail.kimi_k3 import SailDFlashVerify
-
-            self._sail_verify = SailDFlashVerify.create(
-                self._target_logits_processor,
-                unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
-                get_parallel().tp_group,
+            from sglang.srt.hardware_backend.sail.kimi_k3 import (
+                SailDFlashVerify,
+                resolve_dflash_lm_head_group,
             )
+
+            target_lm_head = unwrap_lora_layer(
+                self.target_worker.model_runner.model.lm_head
+            )
+            lm_head_group = resolve_dflash_lm_head_group(
+                self._target_logits_processor, target_lm_head
+            )
+            if lm_head_group is not None:
+                self._sail_verify = SailDFlashVerify.create(
+                    self._target_logits_processor,
+                    target_lm_head,
+                    lm_head_group,
+                )
         # LiLiCorr stages the same candidate ids and q rows as the selector.
-        self._sparse_verify = DFlashSparseVerify.create(
-            logits_processor=self._target_logits_processor,
-            tp_size=get_parallel().tp_group.world_size,
-            has_selector=self.selector is not None or self._lilicorr_sampling_enabled,
-            block_verification=self._block_verification,
-            lm_head=unwrap_lora_layer(self.target_worker.model_runner.model.lm_head),
+        # Upstream DFlashSparseVerify gathers over global tp_group only, so keep
+        # it disabled when the target LM head shards over attn_tp_group.
+        self._sparse_verify = (
+            None
+            if (
+                self._target_logits_processor is not None
+                and self._target_logits_processor.use_attn_tp_group
+            )
+            else DFlashSparseVerify.create(
+                logits_processor=self._target_logits_processor,
+                tp_size=get_parallel().tp_group.world_size,
+                has_selector=self.selector is not None
+                or self._lilicorr_sampling_enabled,
+                block_verification=self._block_verification,
+                lm_head=unwrap_lora_layer(
+                    self.target_worker.model_runner.model.lm_head
+                ),
+            )
         )
         self._aux_graph_runner: Optional[DFlashAuxGraphRunner] = None
         self._logged_aux_graph_mismatch = False
@@ -4130,6 +4152,7 @@ class DFlashWorkerV2(BaseSpecWorker):
             # A staged selector sample implies a sampled (not all-greedy) batch.
             sparse_on_shard = (
                 not argmax_on_shard
+                and logits_layout.group == "tp"
                 and self._sparse_verify is not None
                 and layout is None
                 and self._selector_sample is not None
@@ -4183,7 +4206,9 @@ class DFlashWorkerV2(BaseSpecWorker):
         else:
             accept = self._accept_block(
                 candidates=draft_tokens,
-                next_token_logits=None if argmax_on_shard or sparse_on_shard else logits,
+                next_token_logits=None
+                if argmax_on_shard or sparse_on_shard
+                else logits,
                 sampling_info=info,
                 draft_input=draft_input,
                 prefix_lens=prefix_lens,

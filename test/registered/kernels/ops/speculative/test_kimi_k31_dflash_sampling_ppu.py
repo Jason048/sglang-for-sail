@@ -18,7 +18,16 @@ from sglang.kernels.ops.speculative.ppu_dflash_sampling import (
     tp_certified_topk_selector_accept_nosync,
 )
 from sglang.srt.environ import envs
-from sglang.srt.hardware_backend.sail.kimi_k3 import SailDFlashVerify
+from sglang.srt.hardware_backend.sail import kimi_k3 as sail_kimi_k3
+from sglang.srt.hardware_backend.sail.kimi_k3 import (
+    SailDFlashVerify,
+    resolve_dflash_lm_head_group,
+)
+from sglang.srt.layers import logits_processor as lp_mod
+from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.vocab_parallel_embedding import (
+    VocabParallelEmbeddingShardIndices,
+)
 from sglang.srt.utils import get_device_sm
 from sglang.test.ci.ci_register import register_ppu_ci
 
@@ -896,7 +905,9 @@ def _run_efg_pathological_edge_cases(
 class TestDFlashGate(unittest.TestCase):
     def setUp(self):
         self.group = SimpleNamespace(world_size=8, rank_in_group=0)
-        self.head = SimpleNamespace(org_vocab_size=1024, num_embeddings_per_partition=128)
+        self.head = SimpleNamespace(
+            org_vocab_size=1024, num_embeddings_per_partition=128
+        )
         self.lp = SimpleNamespace(
             vocab_size=1024,
             valid_vocab_limit=1024,
@@ -943,7 +954,10 @@ class TestDFlashGate(unittest.TestCase):
                 logits=torch.zeros(10, 128, dtype=torch.bfloat16),
                 sampling_info=info,
                 candidates=torch.zeros(2, 5, dtype=torch.int64),
-                sample=(torch.zeros(2, 4, 32, dtype=torch.int64), torch.zeros(2, 4, 32)),
+                sample=(
+                    torch.zeros(2, 4, 32, dtype=torch.int64),
+                    torch.zeros(2, 4, 32),
+                ),
                 prefix_lens=torch.ones(2, dtype=torch.int32),
                 outputs=outputs,
             )
@@ -988,7 +1002,10 @@ class TestDFlashGate(unittest.TestCase):
         )
         batch = SimpleNamespace(return_logprob=False, sampling_info=info)
         logits = SimpleNamespace(
-            shape=(10, 128), is_cuda=True, dtype=torch.bfloat16, is_contiguous=lambda: True
+            shape=(10, 128),
+            is_cuda=True,
+            dtype=torch.bfloat16,
+            is_contiguous=lambda: True,
         )
         layout = SimpleNamespace(
             group="tp",
@@ -1020,6 +1037,415 @@ class TestDFlashGate(unittest.TestCase):
         logits.dtype = torch.bfloat16
         batch.return_logprob = True
         self.assertFalse(eligible())
+
+    def test_dp_lm_head_topologies_and_logprob_fallback(self):
+        # Covers Global TP8, EP32/DP4 (--enable-dp-lm-head), and EP64/DP8
+        # (--enable-dp-lm-head, mixed stochastic & return_logprob fallback).
+        vocab_size = 1024
+        width = vocab_size // 8
+        topologies = [
+            ("global_tp8", 8, 5, 8, 5, False, "tp"),
+            ("ep32_dp4_replica2", 32, 19, 8, 3, True, "attn_tp"),
+            ("ep64_dp8_replica7", 64, 62, 8, 6, True, "attn_tp"),
+        ]
+        for (
+            name,
+            tp_size,
+            tp_rank,
+            attn_tp_size,
+            attn_tp_rank,
+            use_attn_tp,
+            expected_group_name,
+        ) in topologies:
+            with self.subTest(topology=name):
+                tp_group = mock.Mock(
+                    world_size=tp_size, rank_in_group=tp_rank, device_group=None
+                )
+                attn_tp_group = (
+                    tp_group
+                    if not use_attn_tp
+                    else mock.Mock(
+                        world_size=attn_tp_size,
+                        rank_in_group=attn_tp_rank,
+                        device_group=None,
+                    )
+                )
+                expected_group = attn_tp_group if use_attn_tp else tp_group
+                expected_group.all_reduce.side_effect = lambda tensor: tensor
+                parallel = SimpleNamespace(
+                    tp_group=tp_group, attn_tp_group=attn_tp_group
+                )
+                rank = expected_group.rank_in_group
+                lp = SimpleNamespace(
+                    vocab_size=vocab_size,
+                    valid_vocab_limit=vocab_size,
+                    final_logit_softcapping=None,
+                    use_attn_tp_group=use_attn_tp,
+                    do_tensor_parallel_all_gather=True,
+                    do_tensor_parallel_all_gather_dp_attn=False,
+                    _lm_head_vp_group=None,
+                    defer_plain_gather=False,
+                )
+                head = SimpleNamespace(
+                    enable_tp=True,
+                    use_attn_tp_group=use_attn_tp,
+                    tp_group=expected_group,
+                    tp_size=8,
+                    org_vocab_size=vocab_size,
+                    num_embeddings_per_partition=width,
+                    shard_indices=VocabParallelEmbeddingShardIndices(
+                        padded_org_vocab_start_index=rank * width,
+                        padded_org_vocab_end_index=(rank + 1) * width,
+                        padded_added_vocab_start_index=vocab_size,
+                        padded_added_vocab_end_index=vocab_size,
+                        org_vocab_start_index=rank * width,
+                        org_vocab_end_index=(rank + 1) * width,
+                        added_vocab_start_index=vocab_size,
+                        added_vocab_end_index=vocab_size,
+                    ),
+                )
+                with mock.patch.object(
+                    sail_kimi_k3, "get_parallel", return_value=parallel
+                ):
+                    self.assertIs(
+                        resolve_dflash_lm_head_group(lp, head), expected_group
+                    )
+                    sampler = SailDFlashVerify.create(lp, head)
+                self.assertIsNotNone(sampler)
+                self.assertIs(sampler.group, expected_group)
+                self.assertEqual(sampler.group_name, expected_group_name)
+                self.assertTrue(lp.defer_plain_gather)
+
+                facts = SimpleNamespace(
+                    edits_logits=False,
+                    seeded=False,
+                    all_greedy=False,
+                    need_min_p=False,
+                    need_top_p=True,
+                    need_top_k=False,
+                    max_top_k=None,
+                )
+                info = SimpleNamespace(
+                    facts=facts,
+                    sampling_mask_batch_indices=None,
+                    sampling_support_logprobs_capture_indices=None,
+                    temperatures=torch.full((2,), 0.6),
+                    top_ks=torch.full((2,), TOP_K_ALL),
+                    top_ps=torch.full((2,), 0.95),
+                )
+                batch = SimpleNamespace(return_logprob=False, sampling_info=info)
+                logits = SimpleNamespace(
+                    shape=(10, width),
+                    is_cuda=True,
+                    dtype=torch.bfloat16,
+                    is_contiguous=lambda: True,
+                )
+                layout = SimpleNamespace(
+                    group=expected_group_name,
+                    softcap=None,
+                    vocab=SimpleNamespace(
+                        start=rank * width, valid=width, vocab_size=vocab_size
+                    ),
+                )
+                output = SimpleNamespace(
+                    next_token_logits=logits, next_token_logits_layout=layout
+                )
+                draft = torch.zeros(2, 5, dtype=torch.int64)
+                sample = (
+                    torch.zeros(2, 4, 32, dtype=torch.int64),
+                    torch.zeros(2, 4, 32),
+                )
+                self.assertTrue(sampler.eligible(batch, output, draft, sample))
+
+                # Wrong layout group (e.g. "tp" under DP LM head) fails closed.
+                layout.group = "tp" if expected_group_name == "attn_tp" else "attn_tp"
+                self.assertFalse(sampler.eligible(batch, output, draft, sample))
+                layout.group = expected_group_name
+
+                # return_logprob=True falls back cleanly to framework gather.
+                batch.return_logprob = True
+                self.assertFalse(sampler.eligible(batch, output, draft, sample))
+                batch.return_logprob = False
+
+                # Dispatch runs on expected_group and emits [OPT_HIT].
+                outputs = (
+                    torch.empty(2, dtype=torch.int32),
+                    torch.empty(2, dtype=torch.int32),
+                    torch.empty(2, dtype=torch.int64),
+                    torch.empty(2, 5, dtype=torch.int64),
+                    torch.empty(2, dtype=torch.int64),
+                )
+                with (
+                    mock.patch.object(
+                        ppu_dflash_sampling, "_jit_tp_cert_topk_module"
+                    ) as jit,
+                    mock.patch.object(
+                        ppu_dflash_sampling, "print_info_once"
+                    ) as mock_hit,
+                ):
+                    sampler.accept(
+                        logits=torch.zeros(10, width, dtype=torch.bfloat16),
+                        sampling_info=info,
+                        candidates=draft,
+                        sample=sample,
+                        prefix_lens=torch.ones(2, dtype=torch.int32),
+                        outputs=outputs,
+                    )
+                self.assertEqual(expected_group.broadcast.call_count, 1)
+                self.assertEqual(expected_group.all_gather_into_tensor.call_count, 2)
+                self.assertEqual(expected_group.all_reduce.call_count, 4)
+                k21_call = jit.return_value.local_online_softmax_top64.call_args
+                self.assertEqual(k21_call.args[4], width)
+                self.assertEqual(k21_call.args[5], rank * width)
+                mock_hit.assert_called_once()
+                self.assertIn(
+                    "[OPT_HIT] SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK",
+                    mock_hit.call_args.args[0],
+                )
+
+    def test_resolve_group_fails_closed_and_jit_requires_sail(self):
+        attn_pg = SimpleNamespace(world_size=8, rank_in_group=3)
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=32, rank_in_group=19),
+            attn_tp_group=attn_pg,
+        )
+        lp = SimpleNamespace(
+            vocab_size=1024,
+            valid_vocab_limit=1024,
+            final_logit_softcapping=None,
+            use_attn_tp_group=True,
+            do_tensor_parallel_all_gather=True,
+            do_tensor_parallel_all_gather_dp_attn=False,
+            _lm_head_vp_group=None,
+            defer_plain_gather=False,
+        )
+
+        def _head(**overrides):
+            base = dict(
+                enable_tp=True,
+                use_attn_tp_group=True,
+                tp_group=attn_pg,
+                tp_size=8,
+                org_vocab_size=1024,
+                num_embeddings_per_partition=128,
+            )
+            base.update(overrides)
+            return SimpleNamespace(**base)
+
+        with mock.patch.object(sail_kimi_k3, "get_parallel", return_value=parallel):
+            self.assertIsNone(
+                resolve_dflash_lm_head_group(lp, _head(use_attn_tp_group=False))
+            )
+            self.assertIsNone(resolve_dflash_lm_head_group(lp, _head(tp_size=4)))
+            self.assertIsNone(
+                resolve_dflash_lm_head_group(
+                    lp, _head(tp_group=SimpleNamespace(world_size=8, rank_in_group=3))
+                )
+            )
+            lp._lm_head_vp_group = object()
+            self.assertIsNone(resolve_dflash_lm_head_group(lp, _head()))
+            lp._lm_head_vp_group = None
+            lora_indices = VocabParallelEmbeddingShardIndices(
+                padded_org_vocab_start_index=384,
+                padded_org_vocab_end_index=512,
+                padded_added_vocab_start_index=1024,
+                padded_added_vocab_end_index=1028,
+                org_vocab_start_index=384,
+                org_vocab_end_index=512,
+                added_vocab_start_index=1024,
+                added_vocab_end_index=1028,
+            )
+            self.assertIsNone(
+                resolve_dflash_lm_head_group(lp, _head(shard_indices=lora_indices))
+            )
+
+        jit_loader = getattr(
+            ppu_dflash_sampling._jit_tp_cert_topk_module,
+            "__wrapped__",
+            ppu_dflash_sampling._jit_tp_cert_topk_module,
+        )
+        if hasattr(jit_loader, "cache_clear"):
+            jit_loader.cache_clear()
+        with (
+            mock.patch.object(ppu_dflash_sampling, "is_sail", return_value=False),
+            mock.patch.object(ppu_dflash_sampling, "load_jit") as mock_jit,
+        ):
+            with self.assertRaises(RuntimeError):
+                jit_loader()
+            mock_jit.assert_not_called()
+
+    def test_logits_processor_attn_tp_deferred_layout_gather_and_argmax(self):
+        class _HarnessLP(LogitsProcessor):
+            def __init__(
+                self,
+                *,
+                vocab_size: int,
+                valid_vocab_size: int | None = None,
+                use_attn_tp_group: bool = True,
+                attn_tp_size: int = 8,
+            ):
+                torch.nn.Module.__init__(self)
+                self.vocab_size = vocab_size
+                self.valid_vocab_size = (
+                    vocab_size if valid_vocab_size is None else valid_vocab_size
+                )
+                self.final_logit_softcapping = None
+                self.use_attn_tp_group = use_attn_tp_group
+                self.attn_tp_size = attn_tp_size
+                self.do_tensor_parallel_all_gather = True
+                self.do_tensor_parallel_all_gather_dp_attn = False
+                self.use_tp_lm_head_all_to_all = False
+                self._lm_head_vp_group = None
+                self.defer_verify_gather = True
+                self.defer_plain_gather = True
+                self.use_row_gather = False
+
+        # 1) _can_defer_plain_gather strict opt-in & platform isolation
+        lp_gate = _HarnessLP(vocab_size=64)
+        cuda_shard = SimpleNamespace(
+            shape=(4, 8),
+            dtype=torch.bfloat16,
+            is_cuda=True,
+            dim=lambda: 2,
+            is_contiguous=lambda: True,
+        )
+        cuda_full = SimpleNamespace(
+            shape=(4, 64),
+            dtype=torch.bfloat16,
+            is_cuda=True,
+            dim=lambda: 2,
+            is_contiguous=lambda: True,
+        )
+        with (
+            mock.patch.object(lp_mod, "_is_npu", False),
+            mock.patch.object(lp_mod, "_is_cpu", False),
+        ):
+            with (
+                mock.patch.object(lp_mod, "is_sail", return_value=True),
+                envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.override(False),
+            ):
+                self.assertFalse(
+                    lp_gate._can_defer_plain_gather(cuda_shard, None, None, None)
+                )
+            with (
+                mock.patch.object(lp_mod, "is_sail", return_value=False),
+                envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.override(True),
+            ):
+                self.assertFalse(
+                    lp_gate._can_defer_plain_gather(cuda_shard, None, None, None)
+                )
+            with (
+                mock.patch.object(lp_mod, "is_sail", return_value=True),
+                envs.SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK.override(True),
+            ):
+                self.assertTrue(
+                    lp_gate._can_defer_plain_gather(cuda_shard, None, None, None)
+                )
+                self.assertFalse(
+                    lp_gate._can_defer_plain_gather(cuda_full, None, None, None)
+                )
+        self.assertFalse(lp_gate.is_deferred_shard(None))
+        self.assertFalse(lp_gate.is_deferred_shard(torch.zeros(4, 64)))
+        self.assertTrue(lp_gate.is_deferred_shard(torch.zeros(4, 8)))
+
+        # 2) _deferred_vocab_layout emits group="attn_tp" with local attn_tp_rank offset
+        parallel = SimpleNamespace(
+            tp_group=SimpleNamespace(world_size=64, rank_in_group=59),
+            attn_tp_group=SimpleNamespace(world_size=8, rank_in_group=3),
+        )
+        lp_big = _HarnessLP(vocab_size=163840)
+        with mock.patch.object(lp_mod, "get_parallel", return_value=parallel):
+            layout = lp_big._deferred_vocab_layout(
+                torch.empty(5, 20480, dtype=torch.bfloat16)
+            )
+        self.assertEqual(layout.group, "attn_tp")
+        self.assertEqual(layout.vocab.start, 3 * 20480)
+        self.assertEqual(layout.vocab.valid, 20480)
+
+        # 3) finish_deferred_gather (3D, padded, masked, f32 None metadata) & deferred_argmax
+        torch.manual_seed(0)
+        rows = 4
+        for vocab_size, valid_vocab_size, shard_width, force_3d in [
+            (64, 60, 8, True),
+            (60, 60, 8, False),
+            (64, 64, 8, False),
+        ]:
+            full = torch.randn((rows, vocab_size), dtype=torch.float32).bfloat16()
+            full[0, 3] = 50.0
+            full[0, 27] = 50.0
+            padded = torch.nn.functional.pad(
+                full, (0, shard_width * 8 - vocab_size), value=99.0
+            )
+            shards = [s.contiguous() for s in padded.split(shard_width, dim=1)]
+            expected = full.float().clone()
+            if valid_vocab_size < vocab_size:
+                expected[:, valid_vocab_size:] = float("-inf")
+            lp = _HarnessLP(vocab_size=vocab_size, valid_vocab_size=valid_vocab_size)
+
+            def _fake_ag(out, _inp):
+                out.copy_(torch.stack(shards, dim=0))
+
+            with (
+                mock.patch.object(
+                    lp_mod, "attn_tp_all_gather_into_tensor", side_effect=_fake_ag
+                ),
+                mock.patch.object(lp, "_casts_gathered_shards", return_value=force_3d),
+            ):
+                got = lp.finish_deferred_gather(shards[3])
+            self.assertEqual(got.dtype, torch.float32)
+            torch.testing.assert_close(got, expected)
+
+            if vocab_size % 8 == 0 and valid_vocab_size == vocab_size:
+                with (
+                    mock.patch.object(
+                        lp_mod, "attn_tp_all_gather_into_tensor", side_effect=_fake_ag
+                    ),
+                    mock.patch.object(
+                        lp_mod,
+                        "gathered_softcap_logits",
+                        side_effect=lambda g, _sc, out: out.copy_(
+                            g.permute(1, 0, 2).reshape(rows, vocab_size).float()
+                        ),
+                    ),
+                ):
+                    got_f32 = lp._gather_attn_tp_logits_to_float32(
+                        shards[2], None, use_buffer=False
+                    )
+                torch.testing.assert_close(got_f32, expected)
+
+            local_max = []
+            for r in range(8):
+                col_off = r * shard_width
+                vw = max(0, min(shard_width, valid_vocab_size - col_off))
+                part = shards[r][:, :vw].float()
+                vals, idx = part.max(dim=-1)
+                local_max.append(torch.stack([vals, (idx + col_off).float()], dim=-1))
+
+            def _ag_argmax(out, _inp):
+                out.copy_(torch.stack(local_max, dim=0).reshape_as(out))
+
+            attn_pg = SimpleNamespace(
+                world_size=8, rank_in_group=5, all_gather_into_tensor=_ag_argmax
+            )
+            par_arg = SimpleNamespace(
+                tp_group=SimpleNamespace(world_size=64, rank_in_group=61),
+                attn_tp_group=attn_pg,
+            )
+
+            def _cpu_argmax(shard_t, _sc, vw, col_off):
+                vals, idx = shard_t[:, :vw].float().max(dim=-1)
+                return torch.stack([vals, (idx + col_off).float()], dim=-1)
+
+            with (
+                mock.patch.object(lp_mod, "get_parallel", return_value=par_arg),
+                mock.patch.object(
+                    lp_mod, "softcap_row_argmax", side_effect=_cpu_argmax
+                ),
+                mock.patch.object(lp_mod, "is_hip", return_value=False),
+            ):
+                got_argmax = lp.deferred_argmax(shards[5])
+            want_argmax = torch.argmax(expected, dim=-1)
+            self.assertTrue(torch.equal(got_argmax, want_argmax))
 
 
 class TestKimiK31DFlashSamplingPPU(unittest.TestCase):

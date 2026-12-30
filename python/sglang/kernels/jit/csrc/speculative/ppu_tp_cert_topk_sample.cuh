@@ -14,10 +14,13 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
-#include <cuda_bf16.h>
-#include <cuda_fp16.h>
 #include <limits>
 #include <type_traits>
+
+#ifndef USE_ROCM
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
 
 namespace sglang::ppu_tp_cert_topk_sample {
 
@@ -3621,3 +3624,5 @@ void fused_tier2_commit_accept(
 }
 
 }  // namespace sglang::ppu_tp_cert_topk_sample
+
+#endif  // !USE_ROCM

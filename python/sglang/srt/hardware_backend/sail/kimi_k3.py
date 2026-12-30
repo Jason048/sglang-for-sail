@@ -269,41 +269,117 @@ def prepare_prefill(experts, logical_ids, get_buffer_for_experts):
         raise
 
 
+def resolve_dflash_lm_head_group(processor, lm_head):
+    """Return the TP8 group sharding ``lm_head`` for target verify, or None.
+
+    Routes global TP8 (``use_attn_tp_group=False`` -> ``parallel.tp_group``)
+    and DP LM head (``use_attn_tp_group=True`` -> ``parallel.attn_tp_group``).
+    """
+    if processor is None or lm_head is None:
+        return None
+    if getattr(processor, "_lm_head_vp_group", None) is not None:
+        return None
+    if not getattr(lm_head, "enable_tp", True):
+        return None
+    if bool(getattr(lm_head, "use_attn_tp_group", False)) != bool(
+        processor.use_attn_tp_group
+    ):
+        return None
+
+    parallel = get_parallel()
+    group = parallel.attn_tp_group if processor.use_attn_tp_group else parallel.tp_group
+    if group is None or int(group.world_size) != 8:
+        return None
+
+    lm_head_tp_group = getattr(lm_head, "tp_group", None)
+    if lm_head_tp_group is not None and lm_head_tp_group is not group:
+        return None
+
+    lm_head_tp_size = getattr(lm_head, "tp_size", None)
+    if lm_head_tp_size is not None and int(lm_head_tp_size) != int(group.world_size):
+        return None
+
+    shard_width = int(getattr(lm_head, "num_embeddings_per_partition", 0))
+    if shard_width <= 0:
+        return None
+    shard = getattr(lm_head, "shard_indices", None)
+    if shard is not None:
+        expected_start = int(group.rank_in_group) * shard_width
+        if (
+            int(getattr(shard, "num_added_elements", 0)) != 0
+            or int(getattr(shard, "num_added_elements_padded", 0)) != 0
+            or int(shard.padded_org_vocab_start_index) != expected_start
+            or int(shard.num_elements_padded) != shard_width
+        ):
+            return None
+    return group
+
+
 class SailDFlashVerify:
     """Sample unmodified TP8 vocabulary shards without materializing dense q."""
 
-    def __init__(self, group, vocab_size):
+    def __init__(self, group, vocab_size, *, group_name: str = "tp"):
         from sglang.kernels.ops.speculative.ppu_dflash_sampling import (
             Tier2NoSyncWorkspace,
         )
 
         self.group = group
         self.vocab_size = vocab_size
+        self.group_name = group_name
         self.workspace = Tier2NoSyncWorkspace()
 
     @classmethod
-    def create(cls, processor, lm_head, group):
-        # Restrict the initial port to a complete, evenly sharded vocabulary.
-        # All ranks must agree before enabling deferred gather or a collective.
+    def create(cls, processor, lm_head, group=None):
+        # Restrict the port to a complete, evenly sharded TP8 vocabulary
+        # (global TP8 or DP-LM-head attention-TP8). All ranks in the LM-head
+        # group must agree before enabling deferred gather or a collective.
+        if processor is None or lm_head is None:
+            return None
+        if group is None:
+            group = resolve_dflash_lm_head_group(processor, lm_head)
+        if group is None:
+            return None
+
+        shard_width = int(getattr(lm_head, "num_embeddings_per_partition", 0))
+        lm_head_tp_group = getattr(lm_head, "tp_group", None)
+        lm_head_tp_size = getattr(lm_head, "tp_size", None)
+        shard = getattr(lm_head, "shard_indices", None)
         if (
-            processor is None
-            or (
+            (
                 envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.is_set()
                 and not envs.SGLANG_OPT_DFLASH_DEFER_PLAIN_GATHER.get()
+            )
+            or getattr(processor, "_lm_head_vp_group", None) is not None
+            or not getattr(lm_head, "enable_tp", True)
+            or bool(getattr(lm_head, "use_attn_tp_group", False))
+            != bool(processor.use_attn_tp_group)
+            or (lm_head_tp_group is not None and lm_head_tp_group is not group)
+            or (
+                lm_head_tp_size is not None
+                and int(lm_head_tp_size) != int(group.world_size)
             )
             or group.world_size != 8
             or processor.final_logit_softcapping
             or processor.valid_vocab_limit != processor.vocab_size
             or getattr(lm_head, "org_vocab_size", None) != processor.vocab_size
-            or getattr(lm_head, "num_embeddings_per_partition", 0) * group.world_size
-            != processor.vocab_size
+            or shard_width * group.world_size != processor.vocab_size
+            or (
+                shard is not None
+                and (
+                    int(getattr(shard, "num_added_elements", 0)) != 0
+                    or int(getattr(shard, "num_added_elements_padded", 0)) != 0
+                    or int(shard.padded_org_vocab_start_index)
+                    != int(group.rank_in_group) * shard_width
+                    or int(shard.num_elements_padded) != shard_width
+                )
+            )
             or not processor.do_tensor_parallel_all_gather
-            or processor.use_attn_tp_group
             or processor.do_tensor_parallel_all_gather_dp_attn
         ):
             return None
         processor.defer_plain_gather = True
-        return cls(group, processor.vocab_size)
+        group_name = "attn_tp" if processor.use_attn_tp_group else "tp"
+        return cls(group, processor.vocab_size, group_name=group_name)
 
     def eligible(self, batch, output, candidates, sample):
         info = batch.sampling_info
@@ -329,7 +405,7 @@ class SailDFlashVerify:
         ids, q = sample
         width = self.vocab_size // self.group.world_size
         return (
-            layout.group == "tp"
+            layout.group == self.group_name
             and not layout.softcap
             and layout.vocab is not None
             and layout.vocab.vocab_size == self.vocab_size

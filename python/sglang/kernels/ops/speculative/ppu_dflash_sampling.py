@@ -11,6 +11,7 @@ import torch.distributed as dist
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.srt.utils.device import is_sail
+from sglang.srt.utils.log_utils import print_info_once
 
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
@@ -37,7 +38,11 @@ def _canonical_device(device: Any) -> torch.device:
 
 @cache_once
 def _jit_tp_cert_topk_module() -> Module:
-    cflags = ["-O3", "--no-simt"] if is_sail() else ["-O3"]
+    if not is_sail():
+        raise RuntimeError(
+            "ppu_tp_cert_topk_sample JIT kernel requires the SAIL/PPU backend."
+        )
+    cflags = ["-O3", "--no-simt"]
     return load_jit(
         "ppu_tp_cert_topk_sample",
         cuda_files=["speculative/ppu_tp_cert_topk_sample.cuh"],
@@ -1005,6 +1010,11 @@ def tp_certified_topk_selector_accept_nosync(
             out_tokens_out,
             new_seq_lens_out,
         )
+
+    print_info_once(
+        f"[OPT_HIT] SGLANG_SAIL_DFLASH_SAMP_TP8_CERT_TOPK "
+        f"(group_size={tp_size}, dtype={local_logits.dtype})"
+    )
 
     if candidates.dtype != torch.int64:
         candidates = candidates.to(torch.int64)
