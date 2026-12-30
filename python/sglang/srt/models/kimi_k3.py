@@ -168,7 +168,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils import is_cuda, is_gfx95_supported, is_hip, is_npu, is_sail
 from sglang.srt.utils.aiter import use_aiter
 from sglang.srt.utils.common import BumpAllocator, LazyValue, get_bool_env_var
-from sglang.srt.utils.log_utils import print_warning_once, rank0_log
+from sglang.srt.utils.log_utils import print_info_once, print_warning_once, rank0_log
 
 if TYPE_CHECKING:
     from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import TGVMRanges
@@ -969,6 +969,18 @@ class KimiK3MoE(nn.Module):
         else:
             return
         if any(getattr(module, "weight", None) is None for module in mods):
+            return
+        # post_load_weights() precedes process_weights_after_loading(); skip BF16
+        # view fusion if any participant is scheduled for SAIL online FP8.
+        check_mods = (
+            (*mods, self.shared_experts.down_proj)
+            if self.shared_experts is not None and len(mods) == 3
+            else mods
+        )
+        if any(
+            getattr(getattr(m, "quant_method", None), "is_sail_online_w8a8_fp8", False)
+            for m in check_mods
+        ):
             return
         dtypes = {m.weight.dtype for m in mods}
         if len(dtypes) != 1 or dtypes.pop() not in (torch.bfloat16, torch.float16):
@@ -2293,8 +2305,11 @@ class KimiK3DeltaAttention(nn.Module):
         # under a quantized checkpoint.
         self.use_fused_input_projection = (
             self.use_full_rank_gate
-            and is_sail()
-            and envs.SGLANG_K3_KDA_INPUT_PROJ_FUSION.get()
+            and get_platform().is_sail
+            and (
+                envs.SGLANG_K3_KDA_INPUT_PROJ_FUSION.get()
+                or envs.SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8.get()
+            )
         )
         # The full-rank [q, k, v, g] merged projection is explicitly sharded
         # using attention-TP placement, so it also supports DP attention.
@@ -2378,6 +2393,7 @@ class KimiK3DeltaAttention(nn.Module):
             self._bfa_w: Optional[torch.Tensor] = None
             self._bfa_f_b_w: Optional[torch.Tensor] = None
             self._bfa_scale: Optional[torch.Tensor] = None
+            self._bfa_sail_online_w8a8 = False
             if _is_hip:
                 # ROCm only: _merge_kda_inproj_weights_hip() may merge the
                 # whole [q,k,v,g | f_a | b] in-proj instead, making _bfa_w a
@@ -2625,6 +2641,17 @@ class KimiK3DeltaAttention(nn.Module):
             return
         if self.use_fused_input_projection and self._merge_scaled_bfa_weights():
             return
+        qkvg = getattr(self, "fused_qkvg_proj", None)
+        if self.use_fused_input_projection and getattr(
+            getattr(qkvg, "quant_method", None), "is_sail_online_w8a8_fp8", False
+        ):
+            from sglang.srt.hardware_backend.sail.quantization.sail_online_w8a8_fp8 import (
+                register_post_fp8_weight_hook,
+            )
+
+            register_post_fp8_weight_hook(qkvg, self._merge_scaled_bfa_weights)
+            self._bfa_f_b_w = self.f_b_proj.weight
+            return
         if self.use_fused_input_projection:
             mods = [self.fused_qkvg_proj, self.f_a_proj, self.b_proj]
             pad_rows_to = 16
@@ -2760,22 +2787,53 @@ class KimiK3DeltaAttention(nn.Module):
         return f_b_weight
 
     def _merge_scaled_bfa_weights(self) -> bool:
+        if (
+            not self.use_full_rank_gate
+            or getattr(self, "_qkvg_gate_float_shard", False)
+            or not hasattr(self, "fused_qkvg_proj")
+        ):
+            return False
+
         from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8LinearMethod
 
         modules = [self.fused_qkvg_proj, self.f_a_proj, self.b_proj]
-        for layer in modules:
-            if (
-                not isinstance(layer.quant_method, W8A8Fp8LinearMethod)
-                or not layer.quant_method.quantization_config.is_checkpoint_fp8_serialized
-                or layer.weight.dtype != torch.float8_e4m3fn
-                or layer.weight_scale.numel() != layer.weight.shape[1]
-            ):
-                return False
+        is_sail_online = (
+            get_platform().is_sail
+            and envs.SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8.get()
+            and getattr(
+                getattr(self.fused_qkvg_proj, "quant_method", None),
+                "is_sail_online_w8a8_fp8",
+                False,
+            )
+        )
+        if is_sail_online:
+            from sglang.srt.hardware_backend.sail.quantization.sail_online_w8a8_fp8 import (
+                prepare_sail_online_bfa_parts,
+            )
 
-        # W8A8Fp8LinearMethod stores loaded weights in (K, N) order.
-        weights = [layer.weight.t() for layer in modules]
+            parts = prepare_sail_online_bfa_parts(
+                self.fused_qkvg_proj, self.f_a_proj, self.b_proj
+            )
+            if parts is None:
+                return False
+            weights, scales = parts
+            # Keep f_a_proj and b_proj as untouched BF16 parameters.
+            rebind_modules = [self.fused_qkvg_proj]
+        else:
+            for layer in modules:
+                if (
+                    not isinstance(layer.quant_method, W8A8Fp8LinearMethod)
+                    or not layer.quant_method.quantization_config.is_checkpoint_fp8_serialized
+                    or layer.weight.dtype != torch.float8_e4m3fn
+                    or layer.weight_scale.numel() != layer.weight.shape[1]
+                ):
+                    return False
+            # W8A8Fp8LinearMethod stores loaded weights in (K, N) order.
+            weights = [layer.weight.t() for layer in modules]
+            scales = [layer.weight_scale.reshape(-1, 1) for layer in modules]
+            rebind_modules = modules
+
         sizes = [weight.shape[0] for weight in weights]
-        scales = [layer.weight_scale.reshape(-1, 1) for layer in modules]
         padding = (-sum(sizes)) % 128
         if padding:
             weights.append(weights[0].new_zeros((padding, weights[0].shape[1])))
@@ -2788,10 +2846,12 @@ class KimiK3DeltaAttention(nn.Module):
             getattr(self, "_bfa_scale", None), torch.cat(scales, dim=0).contiguous()
         )
         self._bfa_fa_size, self._bfa_b_size = sizes[-2:]
+        if is_sail_online:
+            self._bfa_f_b_w = self.f_b_proj.weight
+            self._bfa_sail_online_w8a8 = True
         offset = 0
-        for layer, size in zip(modules, sizes):
-            weight = self._bfa_w[offset : offset + size]
-            layer.weight.data = weight.t()
+        for layer, size in zip(rebind_modules, sizes):
+            layer.weight.data = self._bfa_w[offset : offset + size].t()
             layer.weight_scale.data = self._bfa_scale[offset : offset + size].view_as(
                 layer.weight_scale
             )
@@ -2946,22 +3006,30 @@ class KimiK3DeltaAttention(nn.Module):
         self, hidden_states: torch.Tensor, defer_f_b: bool = False
     ):
         if self.use_full_rank_gate:
-            if self._bfa_scale is not None and hidden_states.dtype == torch.bfloat16:
-                from sglang.kernels.ops.quantization.fp8_kernel import (
-                    sglang_per_token_quant_fp8,
+            is_prequant = isinstance(hidden_states, tuple)
+            if self._bfa_scale is not None and (
+                is_prequant or hidden_states.dtype == torch.bfloat16
+            ):
+                from sglang.srt.hardware_backend.sail.quantization.sail_online_w8a8_fp8 import (
+                    prepare_fp8_lhs,
                 )
                 from sglang.srt.layers.deep_gemm_wrapper.entrypoint import (
                     gemm_nt_f8f8bf16,
                 )
 
-                fused = hidden_states.new_empty(
-                    (hidden_states.shape[0], self._bfa_w.shape[0])
+                if getattr(self, "_bfa_sail_online_w8a8", False):
+                    print_info_once("[OPT_HIT] SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8")
+                first = hidden_states[0] if is_prequant else hidden_states
+                m_rows = first.numel() // first.shape[-1] if first.numel() else 0
+                fused = first.new_empty(
+                    (m_rows, self._bfa_w.shape[0]), dtype=torch.bfloat16
                 )
-                gemm_nt_f8f8bf16(
-                    sglang_per_token_quant_fp8(hidden_states),
-                    (self._bfa_w, self._bfa_scale),
-                    fused,
-                )
+                if m_rows > 0:
+                    gemm_nt_f8f8bf16(
+                        prepare_fp8_lhs(hidden_states),
+                        (self._bfa_w, self._bfa_scale),
+                        fused,
+                    )
                 qkv_end, qkvg_end = self.split_sizes[0], sum(self.split_sizes)
                 f_a_end = qkvg_end + self._bfa_fa_size
                 f_a = fused[:, qkvg_end:f_a_end].contiguous()
@@ -4054,6 +4122,20 @@ class KimiK3LinearModel(nn.Module):
                 )
         if _is_gfx95:
             link_hip_paths(self)
+        if get_platform().is_sail and (
+            envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get()
+            or envs.SGLANG_SAIL_KIMI_DENSE_W8A8_EXTRA.get()
+        ):
+            if self.dense_dwdp is not None:
+                raise ValueError(
+                    "Kimi online W8A8 (SGLANG_SAIL_KIMI_DENSE_W8A8=1) does not "
+                    "support dense DWDP rotating weight slots."
+                )
+            from sglang.srt.hardware_backend.sail.quantization.sail_online_w8a8_fp8 import (
+                sail_enable_kimi_dense_fp8,
+            )
+
+            sail_enable_kimi_dense_fp8(self.layers)
 
     def forward(
         self,

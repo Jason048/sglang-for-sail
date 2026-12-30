@@ -3121,6 +3121,15 @@ class Envs:
         False, deprecated_name="SGLANG_SAIL_FLA_CUDA"
     )
     SGLANG_SAIL_DSV4_USE_INT8 = EnvBool(False)
+    # SAIL online per-channel FP8 W8A8 projections for Kimi-K3 / K3.1 and DFlash
+    # (built on native W8A8Fp8LinearMethod + SAIL DeepGEMM channelwise GEMM).
+    SGLANG_SAIL_KIMI_DENSE_W8A8 = EnvBool(False)
+    # Also quantize routed_expert_down_proj and standalone g_proj to online FP8 W8A8.
+    SGLANG_SAIL_KIMI_DENSE_W8A8_EXTRA = EnvBool(False)
+    # Fuse [fused_qkvg_proj, f_a_proj, b_proj] into one per-channel FP8 GEMM on KDA layers.
+    SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8 = EnvBool(False)
+    # Quantize DFlash draft .mlp.{gate_up_proj,down_proj} to online FP8 W8A8 (keeps fc BF16).
+    SGLANG_SAIL_DFLASH_MLP_W8A8 = EnvBool(False)
     SGLANG_SPARSE_INDEXER_MAX_LOGITS_MB = EnvInt(4096)
     # Use dsv4's bf16 topk kernel for PAGED path; requires logits to be bf16.
     SGLANG_DSA_USE_DSV4_BF16_TOPK = EnvBool(True)

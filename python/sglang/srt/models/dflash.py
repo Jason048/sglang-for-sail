@@ -56,7 +56,12 @@ from sglang.srt.model_loader.weight_utils import (
 )
 from sglang.srt.models.deepseek_v2 import DeepseekV2AttentionMLA
 from sglang.srt.models.utils import keeps_no_quant_config
-from sglang.srt.runtime_context import get_parallel, get_spec
+from sglang.srt.runtime_context import (
+    get_lora,
+    get_parallel,
+    get_platform,
+    get_spec,
+)
 from sglang.srt.speculative.dflash_candidate_topk import (
     candidate_topk,
     muse_gfx95_like,
@@ -1351,6 +1356,19 @@ class DFlashDraftModel(nn.Module):
                     int(draft_config.emb_dim), int(config.vocab_size), bias=False
                 ),
             )
+
+        if (
+            get_platform().is_sail
+            and quant_config is None
+            and not self.is_nemotron_35_draft
+            and not (get_lora().enable_lora or get_lora().lora_paths)
+            and envs.SGLANG_SAIL_DFLASH_MLP_W8A8.get()
+        ):
+            from sglang.srt.hardware_backend.sail.quantization.sail_online_w8a8_fp8 import (
+                sail_enable_dflash_mlp_fp8,
+            )
+
+            sail_enable_dflash_mlp_fp8(self)
 
     def set_block_size(self, block_size: int) -> None:
         """Adopt the block size the worker resolved.

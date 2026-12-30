@@ -2135,6 +2135,19 @@ class PreshardedModelLoader(DefaultModelLoader):
             # distinguish raw canonical scales from in-place swizzled atoms.
             # Name the swizzled families so adding MXFP4/MXFP8 later bumps the key.
             shard_config["lora_cutedsl_swizzled_blockscale"] = "nvfp4"
+        if (
+            envs.SGLANG_SAIL_KIMI_DENSE_W8A8.get()
+            or envs.SGLANG_SAIL_KIMI_DENSE_W8A8_EXTRA.get()
+            or envs.SGLANG_SAIL_KIMI_KDA_FUSE_BFA_W8A8.get()
+            or envs.SGLANG_SAIL_DFLASH_MLP_W8A8.get()
+        ):
+            from sglang.srt.hardware_backend.sail.quantization.sail_online_w8a8_fp8 import (
+                sail_online_w8a8_shard_config_entries,
+            )
+
+            sail_w8a8_entries = sail_online_w8a8_shard_config_entries(model_config)
+            if sail_w8a8_entries:
+                shard_config["sail_online_w8a8_fp8"] = sail_w8a8_entries
         return shard_config
 
     @staticmethod
@@ -2840,6 +2853,11 @@ class PreshardedModelLoader(DefaultModelLoader):
                 )
 
             self._rebind_parameter_aliases(model)
+            for _, module in model.named_modules():
+                post_hooks = getattr(module, "_sail_post_fp8_weight_hooks", None)
+                if post_hooks:
+                    for hook in post_hooks:
+                        hook()
 
             if self._verify_on_load:
                 self._verify_rank_checksum(verify_hashes, plan, rank, presharded_dir)
